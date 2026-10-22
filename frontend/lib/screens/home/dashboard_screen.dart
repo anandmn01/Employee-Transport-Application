@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import '../../theme/app_colors.dart';
 import '../../widgets/glass_background.dart';
 import '../../widgets/glass_card.dart';
+import '../tracking/track_cab_screen.dart';
+import '../notifications/notifications_screen.dart';
 
 class DashboardScreen extends StatelessWidget {
   const DashboardScreen({super.key});
@@ -44,19 +46,32 @@ class DashboardScreen extends StatelessWidget {
                   ),
 
                   // Notification
-                  Container(
-                    width: 46,
-                    height: 46,
-                    decoration: BoxDecoration(
-                      color: AppColors.glassWhite,
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: AppColors.glassBorder,
+
+                  // Notification
+                  GestureDetector(
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) =>
+                          const NotificationsScreen(),
+                        ),
+                      );
+                    },
+                    child: Container(
+                      width: 46,
+                      height: 46,
+                      decoration: BoxDecoration(
+                        color: AppColors.glassWhite,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: AppColors.glassBorder,
+                        ),
                       ),
-                    ),
-                    child: const Icon(
-                      Icons.notifications_none_rounded,
-                      color: AppColors.textPrimary,
+                      child: const Icon(
+                        Icons.notifications_none_rounded,
+                        color: AppColors.textPrimary,
+                      ),
                     ),
                   ),
                 ],
@@ -274,7 +289,14 @@ class DashboardScreen extends StatelessWidget {
 
               // Track Cab
               GestureDetector(
-                onTap: () {},
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const TrackCabScreen(),
+                    ),
+                  );
+                },
                 child: Container(
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(

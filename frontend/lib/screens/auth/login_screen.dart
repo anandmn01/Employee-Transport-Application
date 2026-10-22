@@ -4,7 +4,7 @@ import '../../theme/app_colors.dart';
 import '../../widgets/glass_background.dart';
 import '../../widgets/glass_button.dart';
 import '../../widgets/glass_card.dart';
-import '../home/dashboard_screen.dart';
+import '../main/employee_main_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -45,7 +45,7 @@ class _LoginScreenState extends State<LoginScreen> {
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
-        builder: (context) => const DashboardScreen(),
+        builder: (context) => const EmployeeMainScreen(),
       ),
     );
   }
