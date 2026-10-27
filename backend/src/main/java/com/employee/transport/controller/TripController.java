@@ -1,0 +1,132 @@
+
+package com.employee.transport.controller;
+
+import com.employee.transport.entity.Trip;
+import com.employee.transport.service.TripService;
+import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import com.employee.transport.dto.TripCreateRequest;
+import jakarta.validation.Valid;
+import com.employee.transport.dto.TripResponse;
+import com.employee.transport.dto.TripGroupPreview;
+import com.employee.transport.dto.TripGroupConfirmRequest;
+
+import java.time.LocalDate;
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/trips")
+public class TripController {
+
+    private final TripService tripService;
+
+    public TripController(TripService tripService) {
+        this.tripService = tripService;
+    }
+
+    @GetMapping
+public ResponseEntity<List<TripResponse>> getAllTrips() {
+    return ResponseEntity.ok(tripService.getAllTrips());
+}
+
+    @GetMapping("/{id}")
+public ResponseEntity<TripResponse> getTripById(@PathVariable Long id) {
+    return tripService.getTripById(id)
+            .map(ResponseEntity::ok)
+            .orElseGet(() -> ResponseEntity.notFound().build());
+}
+
+    @GetMapping("/date/{tripDate}")
+    public ResponseEntity<List<TripResponse>> getTripsByDate(
+            @PathVariable
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+            LocalDate tripDate) {
+        return ResponseEntity.ok(
+                tripService.getTripsByDate(tripDate));
+    }
+
+    @GetMapping("/status/{status}")
+    public ResponseEntity<List<TripResponse>> getTripsByStatus(
+            @PathVariable String status) {
+        return ResponseEntity.ok(
+                tripService.getTripsByStatus(status));
+    }
+
+    @GetMapping("/date/{tripDate}/shift/{shift}")
+    public ResponseEntity<List<TripResponse>> getTripsByDateAndShift(
+            @PathVariable
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+            LocalDate tripDate,
+            @PathVariable String shift) {
+        return ResponseEntity.ok(
+                tripService.getTripsByDateAndShift(tripDate, shift));
+    }
+
+ @PostMapping
+public ResponseEntity<TripResponse> createTrip(
+        @Valid @RequestBody TripCreateRequest request) {
+
+    return ResponseEntity.ok(
+            tripService.createTrip(request)
+    );
+}
+
+@PutMapping("/{tripId}/assign")
+public ResponseEntity<TripResponse> assignDriverAndVehicle(
+        @PathVariable Long tripId,
+        @RequestParam Long driverId,
+        @RequestParam Long vehicleId) {
+
+    return ResponseEntity.ok(
+            tripService.assignDriverAndVehicle(
+                    tripId, driverId, vehicleId)
+    );
+}
+
+
+@PostMapping("/{tripId}/employees/{employeeId}")
+public ResponseEntity<TripResponse> assignEmployeeToTrip(
+        @PathVariable Long tripId,
+        @PathVariable Long employeeId) {
+
+    return ResponseEntity.ok(
+            tripService.assignEmployeeToTrip(
+                    tripId, employeeId)
+    );
+}
+
+
+@GetMapping("/{tripId}/employees")
+public ResponseEntity<List<Long>> getEmployeesForTrip(
+        @PathVariable Long tripId) {
+
+    return ResponseEntity.ok(
+            tripService.getEmployeeIdsForTrip(tripId)
+    );
+}
+
+@GetMapping("/group-preview")
+public ResponseEntity<List<TripGroupPreview>> previewEmployeeGroups(
+        @RequestParam
+        @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+        LocalDate tripDate,
+        @RequestParam String shift,
+        @RequestParam String direction) {
+
+    return ResponseEntity.ok(
+            tripService.previewEmployeeGroups(
+                    tripDate, shift, direction));
+}
+
+@PostMapping("/confirm-group")
+public ResponseEntity<TripResponse> confirmEmployeeGroup(
+        @Valid @RequestBody TripGroupConfirmRequest request) {
+
+    return ResponseEntity.ok(
+            tripService.confirmEmployeeGroup(request)
+    );
+}
+
+
+}
