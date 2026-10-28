@@ -108,7 +108,7 @@ CREATE DATABASE employee_transport_db;
 
 ```sql
 -- Optional: Create dedicated user if desired
-CREATE USER transport_user WITH ENCRYPTED PASSWORD 'your_password';
+CREATE USER transport_user WITH ENCRYPTED PASSWORD '<YOUR_DB_PASSWORD>';
 GRANT ALL PRIVILEGES ON DATABASE employee_transport_db TO transport_user;
 ```
 
@@ -193,7 +193,7 @@ curl -X POST http://localhost:8080/api/auth/accounts \
   -H "Content-Type: application/json" \
   -d '{
     "employeeId": 1,
-    "password": "Password@123",
+    "password": "<YOUR_ACCOUNT_PASSWORD>",
     "role": "EMPLOYEE"
   }'
 ```
@@ -205,7 +205,7 @@ curl -X POST http://localhost:8080/api/auth/login \
   -H "Content-Type: application/json" \
   -d '{
     "employeeId": 1,
-    "password": "Password@123"
+    "password": "<YOUR_ACCOUNT_PASSWORD>"
   }'
 ```
 
@@ -319,3 +319,4 @@ Developed as a showcase of modern full-stack development, distributed architectu
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).
+
