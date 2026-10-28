@@ -5,6 +5,8 @@ import '../../widgets/glass_background.dart';
 import '../../widgets/glass_button.dart';
 import '../../widgets/glass_card.dart';
 import '../main/employee_main_screen.dart';
+import 'dart:convert';
+import 'package:http/http.dart' as http;
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -21,6 +23,7 @@ class _LoginScreenState extends State<LoginScreen> {
   TextEditingController();
 
   bool obscurePassword = true;
+  bool isLoading = false;
 
   @override
   void dispose() {
@@ -29,27 +32,88 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  void login() {
-    final employeeId = employeeIdController.text.trim();
-    final password = passwordController.text;
+  
+Future<void> login() async {
+  if (isLoading) return;
 
-    if (employeeId.isEmpty || password.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please enter Employee ID and password'),
-        ),
-      );
-      return;
-    }
+  final employeeId = employeeIdController.text.trim();
+  final password = passwordController.text;
 
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(
-        builder: (context) => const EmployeeMainScreen(),
+  if (employeeId.isEmpty || password.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Please enter Employee ID and password'),
       ),
     );
+    return;
   }
 
+  setState(() {
+    isLoading = true;
+  });
+
+  try {
+    final response = await http
+        .post(
+          Uri.parse('http://localhost:8080/api/auth/login'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'employeeCode': employeeId,
+            'password': password,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+
+    if (!mounted) return;
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      final responseData = jsonDecode(response.body);
+
+      if (responseData is Map &&
+          responseData['employeeCode'] != null &&
+          responseData['role'] != null) {
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (context) => const EmployeeMainScreen(),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Unexpected response from the server'),
+          ),
+        );
+      }
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            response.statusCode == 401
+                ? 'Invalid Employee ID or password'
+                : 'Login failed. Please try again.',
+          ),
+        ),
+      );
+    }
+  } catch (e) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Cannot connect to the server. Check that the backend is running.',
+        ),
+      ),
+    );
+  } finally {
+    if (mounted) {
+      setState(() {
+        isLoading = false;
+      });
+    }
+  }
+}
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -191,11 +255,23 @@ class _LoginScreenState extends State<LoginScreen> {
                         const SizedBox(height: 24),
 
                         // Login button
-                        GlassButton(
-                          text: 'Sign In',
-                          icon: Icons.arrow_forward_rounded,
-                          onPressed: login,
-                        ),
+                       
+ // Login button
+ GlassButton(
+   text: isLoading ? 'Signing In...' : 'Sign In',
+   icon: isLoading
+       ? Icons.hourglass_top_rounded
+       : Icons.arrow_forward_rounded,
+   onPressed: login,
+ ),
+
+ if (isLoading) ...[
+   const SizedBox(height: 12),
+   const Center(
+     child: CircularProgressIndicator(),
+   ),
+ ],
+
 
                         const SizedBox(height: 16),
 
