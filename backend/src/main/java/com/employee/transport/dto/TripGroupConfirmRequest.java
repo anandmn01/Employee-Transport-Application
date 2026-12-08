@@ -1,13 +1,20 @@
-
 package com.employee.transport.dto;
-
-import java.time.LocalDate;
-import java.util.List;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 
+import java.time.LocalDate;
+import java.util.List;
+
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
 public class TripGroupConfirmRequest {
 
     @NotNull(message = "Trip date is required")
@@ -24,47 +31,4 @@ public class TripGroupConfirmRequest {
 
     @NotEmpty(message = "At least one employee is required")
     private List<Long> employeeIds;
-
-    public TripGroupConfirmRequest() {
-    }
-
-    public LocalDate getTripDate() {
-        return tripDate;
-    }
-
-    public void setTripDate(LocalDate tripDate) {
-        this.tripDate = tripDate;
-    }
-
-    public String getShift() {
-        return shift;
-    }
-
-    public void setShift(String shift) {
-        this.shift = shift;
-    }
-
-    public String getDirection() {
-        return direction;
-    }
-
-    public void setDirection(String direction) {
-        this.direction = direction;
-    }
-
-    public Long getPickupAreaId() {
-        return pickupAreaId;
-    }
-
-    public void setPickupAreaId(Long pickupAreaId) {
-        this.pickupAreaId = pickupAreaId;
-    }
-
-    public List<Long> getEmployeeIds() {
-        return employeeIds;
-    }
-
-    public void setEmployeeIds(List<Long> employeeIds) {
-        this.employeeIds = employeeIds;
-    }
 }

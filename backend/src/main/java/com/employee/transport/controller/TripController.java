@@ -11,19 +11,17 @@ import jakarta.validation.Valid;
 import com.employee.transport.dto.TripResponse;
 import com.employee.transport.dto.TripGroupPreview;
 import com.employee.transport.dto.TripGroupConfirmRequest;
+import lombok.RequiredArgsConstructor;
 
 import java.time.LocalDate;
 import java.util.List;
 
 @RestController
 @RequestMapping("/api/trips")
+@RequiredArgsConstructor
 public class TripController {
 
     private final TripService tripService;
-
-    public TripController(TripService tripService) {
-        this.tripService = tripService;
-    }
 
     @GetMapping
 public ResponseEntity<List<TripResponse>> getAllTrips() {

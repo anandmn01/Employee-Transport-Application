@@ -3,6 +3,7 @@ package com.employee.transport.controller;
 
 import com.employee.transport.entity.Driver;
 import com.employee.transport.service.DriverService;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -10,13 +11,10 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/drivers")
+@RequiredArgsConstructor
 public class DriverController {
 
     private final DriverService driverService;
-
-    public DriverController(DriverService driverService) {
-        this.driverService = driverService;
-    }
 
     @GetMapping
     public ResponseEntity<List<Driver>> getAllDrivers() {

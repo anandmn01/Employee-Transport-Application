@@ -1,10 +1,17 @@
-
 package com.employee.transport.dto;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
 public class DriverCreateRequest {
 
     @NotBlank(message = "Driver code is required")
@@ -25,36 +32,4 @@ public class DriverCreateRequest {
     @NotBlank(message = "License number is required")
     @Size(max = 50, message = "License number cannot exceed 50 characters")
     private String licenseNumber;
-
-    public String getDriverCode() {
-        return driverCode;
-    }
-
-    public void setDriverCode(String driverCode) {
-        this.driverCode = driverCode;
-    }
-
-    public String getFullName() {
-        return fullName;
-    }
-
-    public void setFullName(String fullName) {
-        this.fullName = fullName;
-    }
-
-    public String getPhone() {
-        return phone;
-    }
-
-    public void setPhone(String phone) {
-        this.phone = phone;
-    }
-
-    public String getLicenseNumber() {
-        return licenseNumber;
-    }
-
-    public void setLicenseNumber(String licenseNumber) {
-        this.licenseNumber = licenseNumber;
-    }
 }

@@ -3,6 +3,7 @@ package com.employee.transport.service;
 
 import com.employee.transport.entity.Driver;
 import com.employee.transport.repository.DriverRepository;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -10,13 +11,10 @@ import java.util.List;
 import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
 public class DriverService {
 
     private final DriverRepository driverRepository;
-
-    public DriverService(DriverRepository driverRepository) {
-        this.driverRepository = driverRepository;
-    }
 
     @Transactional(readOnly = true)
     public List<Driver> getAllDrivers() {

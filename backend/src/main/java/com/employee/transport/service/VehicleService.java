@@ -3,6 +3,7 @@ package com.employee.transport.service;
 
 import com.employee.transport.entity.Vehicle;
 import com.employee.transport.repository.VehicleRepository;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -10,13 +11,10 @@ import java.util.List;
 import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
 public class VehicleService {
 
     private final VehicleRepository vehicleRepository;
-
-    public VehicleService(VehicleRepository vehicleRepository) {
-        this.vehicleRepository = vehicleRepository;
-    }
 
     @Transactional(readOnly = true)
     public List<Vehicle> getAllVehicles() {

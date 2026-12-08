@@ -1,15 +1,23 @@
-
 package com.employee.transport.entity;
 
 import jakarta.persistence.*;
+import lombok.AccessLevel;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
 import java.time.LocalDate;
 
 @Entity
 @Table(name = "trips")
+@Getter
+@Setter
+@NoArgsConstructor
 public class Trip {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Setter(AccessLevel.NONE)
     private Long id;
 
     @Column(name = "trip_date", nullable = false)
@@ -35,67 +43,4 @@ public class Trip {
 
     @Column(nullable = false)
     private String status = "PLANNING";
-
-    public Trip() {
-    }
-
-    public Long getId() {
-        return id;
-    }
-
-    public LocalDate getTripDate() {
-        return tripDate;
-    }
-
-    public void setTripDate(LocalDate tripDate) {
-        this.tripDate = tripDate;
-    }
-
-    public String getShift() {
-        return shift;
-    }
-
-    public void setShift(String shift) {
-        this.shift = shift;
-    }
-
-    public String getDirection() {
-        return direction;
-    }
-
-    public void setDirection(String direction) {
-        this.direction = direction;
-    }
-
-    public PickupArea getPickupArea() {
-        return pickupArea;
-    }
-
-    public void setPickupArea(PickupArea pickupArea) {
-        this.pickupArea = pickupArea;
-    }
-
-    public Driver getDriver() {
-        return driver;
-    }
-
-    public void setDriver(Driver driver) {
-        this.driver = driver;
-    }
-
-    public Vehicle getVehicle() {
-        return vehicle;
-    }
-
-    public void setVehicle(Vehicle vehicle) {
-        this.vehicle = vehicle;
-    }
-
-    public String getStatus() {
-        return status;
-    }
-
-    public void setStatus(String status) {
-        this.status = status;
-    }
 }

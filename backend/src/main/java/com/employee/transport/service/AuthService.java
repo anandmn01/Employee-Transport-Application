@@ -14,22 +14,15 @@ import com.employee.transport.entity.Employee;
 import com.employee.transport.repository.EmployeeRepository;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
+import lombok.RequiredArgsConstructor;
 
 @Service
+@RequiredArgsConstructor
 public class AuthService {
 
     private final UserAccountRepository userAccountRepository;
     private final PasswordEncoder passwordEncoder;
     private final EmployeeRepository employeeRepository;
-
-    public AuthService(
-            UserAccountRepository userAccountRepository,
-            PasswordEncoder passwordEncoder,
-            EmployeeRepository employeeRepository) {
-        this.userAccountRepository = userAccountRepository;
-        this.passwordEncoder = passwordEncoder;
-        this.employeeRepository = employeeRepository;
-    }
 
     @Transactional(readOnly = true)
     public LoginResponse login(LoginRequest request) {
@@ -53,17 +46,14 @@ public class AuthService {
                 "Login successful");
     }
 
-    
-@Transactional
+ @Transactional
 public LoginResponse createAccount(CreateAccountRequest request) {
-    if (!java.util.Set.of("EMPLOYEE", "DRIVER", "ADMIN", "VENDOR")
-            .contains(request.getRole())) {
-        throw new IllegalArgumentException("Invalid role.");
-    }
 
-    Employee employee = employeeRepository.findById(request.getEmployeeId())
+    Employee employee = employeeRepository
+            .findByEmployeeCode(request.getEmployeeCode())
             .orElseThrow(() -> new IllegalArgumentException(
-                    "Employee not found with ID: " + request.getEmployeeId()));
+                    "Employee not found with code: "
+                            + request.getEmployeeCode()));
 
     if (!employee.isActive()) {
         throw new IllegalArgumentException(
@@ -79,8 +69,9 @@ public LoginResponse createAccount(CreateAccountRequest request) {
 
     UserAccount account = new UserAccount();
     account.setEmployee(employee);
-    account.setPasswordHash(passwordEncoder.encode(request.getPassword()));
-    account.setRole(request.getRole());
+    account.setPasswordHash(
+            passwordEncoder.encode(request.getPassword()));
+    account.setRole("EMPLOYEE");
     account.setActive(true);
 
     userAccountRepository.save(account);

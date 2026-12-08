@@ -1,4 +1,3 @@
-
 package com.employee.transport.dto;
 
 import jakarta.validation.constraints.Email;
@@ -7,9 +6,17 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PastOrPresent;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 
 import java.time.LocalDate;
 
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
 public class EmployeeCreateRequest {
 
     @NotBlank(message = "Employee code is required")
@@ -37,55 +44,4 @@ public class EmployeeCreateRequest {
 
     @PastOrPresent(message = "Joining date cannot be in the future")
     private LocalDate joiningDate;
-
-    public EmployeeCreateRequest() {
-    }
-
-    public String getEmployeeCode() {
-        return employeeCode;
-    }
-
-    public void setEmployeeCode(String employeeCode) {
-        this.employeeCode = employeeCode;
-    }
-
-    public String getFullName() {
-        return fullName;
-    }
-
-    public void setFullName(String fullName) {
-        this.fullName = fullName;
-    }
-
-    public String getEmail() {
-        return email;
-    }
-
-    public void setEmail(String email) {
-        this.email = email;
-    }
-
-    public String getPhone() {
-        return phone;
-    }
-
-    public void setPhone(String phone) {
-        this.phone = phone;
-    }
-
-    public Long getPickupAreaId() {
-        return pickupAreaId;
-    }
-
-    public void setPickupAreaId(Long pickupAreaId) {
-        this.pickupAreaId = pickupAreaId;
-    }
-
-    public LocalDate getJoiningDate() {
-        return joiningDate;
-    }
-
-    public void setJoiningDate(LocalDate joiningDate) {
-        this.joiningDate = joiningDate;
-    }
 }

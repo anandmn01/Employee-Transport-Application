@@ -7,7 +7,16 @@ import '../profile/profile_screen.dart';
 
 
 class EmployeeMainScreen extends StatefulWidget {
-  const EmployeeMainScreen({super.key});
+  final String employeeCode;
+  final String fullName;
+  final String role;
+
+  const EmployeeMainScreen({
+    super.key,
+    required this.employeeCode,
+    required this.fullName,
+    required this.role,
+  });
 
   @override
   State<EmployeeMainScreen> createState() => _EmployeeMainScreenState();
@@ -16,12 +25,16 @@ class EmployeeMainScreen extends StatefulWidget {
 class _EmployeeMainScreenState extends State<EmployeeMainScreen> {
   int selectedIndex = 0;
 
-  final List<Widget> screens = const [
-    DashboardScreen(),
-  MyTripScreen(),
-  RouteScreen(),
-  ProfileScreen(),
-  ];
+  late final List<Widget> screens = [
+  const DashboardScreen(),
+  const MyTripScreen(),
+  const RouteScreen(),
+  ProfileScreen(
+    employeeCode: widget.employeeCode,
+    fullName: widget.fullName,
+    role: widget.role,
+  ),
+];
 
   @override
   Widget build(BuildContext context) {

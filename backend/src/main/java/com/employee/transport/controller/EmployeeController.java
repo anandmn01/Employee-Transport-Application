@@ -11,18 +11,16 @@ import com.employee.transport.dto.EmployeeCreateRequest;
 import org.springframework.data.domain.Page;
 import org.springframework.web.bind.annotation.RequestParam;
 import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
 
 import java.util.List;
 
 @RestController
 @RequestMapping("/api/employees")
+@RequiredArgsConstructor
 public class EmployeeController {
 
     private final EmployeeService employeeService;
-
-    public EmployeeController(EmployeeService employeeService) {
-        this.employeeService = employeeService;
-    }
 
     @GetMapping
     public ResponseEntity<List<EmployeeResponse>> getAllEmployees() {
@@ -70,6 +68,18 @@ public ResponseEntity<?> getEmployeeById(@PathVariable Long id) {
                     )));
 }
 
+@GetMapping("/code/{employeeCode}")
+public ResponseEntity<?> getEmployeeByCode(
+        @PathVariable String employeeCode) {
+
+    return employeeService.getEmployeeByEmployeeCode(employeeCode)
+            .<ResponseEntity<?>>map(ResponseEntity::ok)
+            .orElseGet(() -> ResponseEntity
+                    .status(404)
+                    .body(java.util.Map.of(
+                            "error", "Employee not found with code: " + employeeCode
+                    )));
+}
     @PostMapping
 public ResponseEntity<EmployeeResponse> createEmployee(
         @Valid @RequestBody EmployeeCreateRequest request) {

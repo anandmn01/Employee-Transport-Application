@@ -1,3 +1,6 @@
 .idea/
 .dart_tool/
 build/
+*.log
+*.backup
+*.zip

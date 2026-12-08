@@ -1,0 +1,46 @@
+server:
+  port: 8083
+
+spring:
+  application:
+    name: auth-service
+
+  datasource:
+    url: jdbc:postgresql://localhost:9010/employee_transport_db
+    username: user
+    password: ${DB_PASSWORD:password}
+    driver-class-name: org.postgresql.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: none
+    show-sql: true
+    open-in-view: false
+
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka/
+    register-with-eureka: true
+    fetch-registry: true
+
+  instance:
+    prefer-ip-address: true
+
+security:
+  jwt:
+    secret: ${JWT_SECRET}
+    expiration-ms: 86400000
+
+  bootstrap:
+    secret: ${ADMIN_BOOTSTRAP_SECRET}
+    employee-code: EMP-1001
+
+  internal:
+    secret: ${INTERNAL_SERVICE_SECRET}
+
+logging:
+  level:
+    org.springframework.security: TRACE
+    com.employee.transport.security: DEBUG

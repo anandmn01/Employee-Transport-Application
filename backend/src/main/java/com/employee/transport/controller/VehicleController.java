@@ -3,6 +3,7 @@ package com.employee.transport.controller;
 
 import com.employee.transport.entity.Vehicle;
 import com.employee.transport.service.VehicleService;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -10,13 +11,10 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/vehicles")
+@RequiredArgsConstructor
 public class VehicleController {
 
     private final VehicleService vehicleService;
-
-    public VehicleController(VehicleService vehicleService) {
-        this.vehicleService = vehicleService;
-    }
 
     @GetMapping
     public ResponseEntity<List<Vehicle>> getAllVehicles() {

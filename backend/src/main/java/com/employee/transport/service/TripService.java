@@ -22,8 +22,10 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import com.employee.transport.dto.TripGroupConfirmRequest;
+import lombok.RequiredArgsConstructor;
 
 @Service
+@RequiredArgsConstructor
 public class TripService {
 
     private final TripRepository tripRepository;
@@ -32,21 +34,6 @@ public class TripService {
 private final VehicleRepository vehicleRepository;
 private final EmployeeRepository employeeRepository;
 private final TripPassengerRepository tripPassengerRepository;
-
-    public TripService(
-        TripRepository tripRepository,
-        PickupAreaRepository pickupAreaRepository,
-        DriverRepository driverRepository,
-        VehicleRepository vehicleRepository,
-        EmployeeRepository employeeRepository,
-        TripPassengerRepository tripPassengerRepository) {
-    this.tripRepository = tripRepository;
-    this.pickupAreaRepository = pickupAreaRepository;
-    this.driverRepository = driverRepository;
-    this.vehicleRepository = vehicleRepository;
-    this.employeeRepository=employeeRepository;
-    this.tripPassengerRepository=tripPassengerRepository;
-}
 
    @Transactional(readOnly = true)
 public List<TripResponse> getAllTrips() {

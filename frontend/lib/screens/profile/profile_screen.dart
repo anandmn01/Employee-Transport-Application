@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 
 import '../../theme/app_colors.dart';
@@ -6,8 +8,61 @@ import '../../widgets/glass_card.dart';
 import '../notifications/notifications_screen.dart';
 import '../trip/trip_history_screen.dart';
 
-class ProfileScreen extends StatelessWidget {
-  const ProfileScreen({super.key});
+class ProfileScreen extends StatefulWidget {
+  final String employeeCode;
+  final String fullName;
+  final String role;
+
+
+  const ProfileScreen({
+    super.key,
+    required this.employeeCode,
+    required this.fullName,
+    required this.role,
+  });
+
+  @override
+State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+
+Map<String, dynamic>? employeeData;
+  bool isLoading = true;
+  String? errorMessage;
+
+  @override
+void initState() {
+  super.initState();
+  fetchEmployeeDetails();
+}
+
+Future<void> fetchEmployeeDetails() async {
+  try {
+    final response = await http.get(
+      Uri.parse(
+        'http://localhost:8080/api/employees/code/${widget.employeeCode}',
+      ),
+    );
+
+    if (response.statusCode == 200) {
+      setState(() {
+        employeeData = jsonDecode(response.body);
+        isLoading = false;
+      });
+    } else {
+      setState(() {
+        errorMessage = 'Failed to load employee details';
+        isLoading = false;
+      });
+    }
+  } catch (e) {
+    setState(() {
+      errorMessage = 'Unable to connect to the server';
+      isLoading = false;
+    });
+  }
+}
 
   @override
   Widget build(BuildContext context) {
@@ -57,8 +112,8 @@ class ProfileScreen extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 14),
-                      const Text(
-                        'Anand Kumar',
+                       Text(
+                        widget.fullName,
                         style: TextStyle(
                           fontSize: 21,
                           fontWeight: FontWeight.w800,
@@ -66,8 +121,8 @@ class ProfileScreen extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 5),
-                      const Text(
-                        'Employee ID: EMP001',
+                      Text(
+                        'Employee ID: ${widget.employeeCode}',
                         style: TextStyle(
                           fontSize: 13,
                           color: AppColors.textSecondary,
@@ -83,15 +138,15 @@ class ProfileScreen extends StatelessWidget {
                           color: AppColors.success.withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(20),
                         ),
-                        child: const Text(
-                          'Active Employee',
+                        child:  Text(
+                          widget.role.replaceAll('_', ' '),
                           style: TextStyle(
                             color: AppColors.success,
                             fontWeight: FontWeight.w600,
                             fontSize: 12,
                           ),
                         ),
-                      ),
+                      ), 
                     ],
                   ),
                 ),
@@ -109,31 +164,37 @@ class ProfileScreen extends StatelessWidget {
               ),
               const SizedBox(height: 12),
 
-              const GlassCard(
+               GlassCard(
                 child: Column(
                   children: [
                     _ProfileInfoRow(
                       icon: Icons.badge_outlined,
                       label: 'Employee ID',
-                      value: 'EMP001',
+                      value: widget.employeeCode
                     ),
                     Divider(height: 24, color: AppColors.glassBorder),
                     _ProfileInfoRow(
                       icon: Icons.email_outlined,
                       label: 'Email Address',
-                      value: 'anand@example.com',
+                      value: isLoading
+    ? 'Loading...'
+    : (employeeData?['email']?.toString() ?? 'Not available'),
                     ),
                     Divider(height: 24, color: AppColors.glassBorder),
                     _ProfileInfoRow(
                       icon: Icons.phone_outlined,
                       label: 'Phone Number',
-                      value: '+91 98765 43210',
+                      value: isLoading
+    ? 'Loading...'
+    : (employeeData?['phone']?.toString() ?? 'Not available'),
                     ),
                     Divider(height: 24, color: AppColors.glassBorder),
                     _ProfileInfoRow(
                       icon: Icons.location_on_outlined,
                       label: 'Pickup Location',
-                      value: 'Sector 24',
+                      value: isLoading
+    ? 'Loading...'
+    : (employeeData?['pickupAreaName']?.toString() ?? 'Not available'),
                     ),
                   ],
                 ),

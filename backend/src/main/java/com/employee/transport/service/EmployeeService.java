@@ -12,20 +12,17 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import lombok.RequiredArgsConstructor;
 
 import java.util.List;
 import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
 public class EmployeeService {
 
     private final EmployeeRepository employeeRepository;
     private final PickupAreaRepository pickupAreaRepository;
-
-    public EmployeeService(EmployeeRepository employeeRepository ,PickupAreaRepository pickupAreaRepository) {
-        this.employeeRepository = employeeRepository;
-        this.pickupAreaRepository = pickupAreaRepository;
-    }
 
     @Transactional(readOnly = true)
     public List<EmployeeResponse> getAllEmployees() {
@@ -100,6 +97,12 @@ public List<EmployeeResponse> getActiveEmployees() {
         return employeeRepository.findById(id)
                 .map(this::toResponse);
     }
+
+    @Transactional(readOnly = true)
+public Optional<EmployeeResponse> getEmployeeByEmployeeCode(String employeeCode) {
+    return employeeRepository.findByEmployeeCode(employeeCode)
+            .map(this::toResponse);
+}
 
    @Transactional
 public EmployeeResponse saveEmployee(Employee employee, Long pickupAreaId) {

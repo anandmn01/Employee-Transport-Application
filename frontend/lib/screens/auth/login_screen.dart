@@ -7,6 +7,7 @@ import '../../widgets/glass_card.dart';
 import '../main/employee_main_screen.dart';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'registration_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -73,11 +74,15 @@ Future<void> login() async {
           responseData['employeeCode'] != null &&
           responseData['role'] != null) {
         Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(
-            builder: (context) => const EmployeeMainScreen(),
-          ),
-        );
+  context,
+  MaterialPageRoute(
+    builder: (context) => EmployeeMainScreen(
+      employeeCode: responseData['employeeCode'].toString(),
+      fullName: responseData['fullName'].toString(),
+      role: responseData['role'].toString(),
+    ),
+  ),
+);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -222,7 +227,7 @@ Future<void> login() async {
                             ),
                           ),
                         ),
-
+                          
                         const SizedBox(height: 16),
 
                         // Password
@@ -271,8 +276,24 @@ Future<void> login() async {
      child: CircularProgressIndicator(),
    ),
  ],
+                       const SizedBox(height: 12),
 
-
+TextButton(
+  onPressed: isLoading
+      ? null
+      : () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => const RegistrationScreen(),
+            ),
+          );
+        },
+  child: const Text(
+    'New employee? Create Account',
+  ),
+),
+ 
                         const SizedBox(height: 16),
 
                         const Center(
