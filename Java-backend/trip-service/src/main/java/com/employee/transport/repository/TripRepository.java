@@ -52,4 +52,28 @@ public interface TripRepository extends JpaRepository<Trip, Long> {
             String status,
             Long tripId
     );
+
+    @Query("""
+        SELECT DISTINCT t.vehicleId
+        FROM Trip t
+        WHERE t.vehicleId IS NOT NULL
+          AND t.tripDate = :tripDate
+          AND t.shift = :shift
+          AND t.direction = :direction
+          AND t.status <> 'CANCELLED'
+    """)
+    List<Long> findAssignedVehicleIdsForSchedule(
+            @Param("tripDate") LocalDate tripDate,
+            @Param("shift") String shift,
+            @Param("direction") String direction
+    );
+
+    @Query(
+        value = "SELECT pg_advisory_xact_lock(hashtext(:resourceScope), hashtext(:scheduleKey)) IS NULL",
+        nativeQuery = true
+    )
+    Boolean acquireScheduleLock(
+            @Param("resourceScope") String resourceScope,
+            @Param("scheduleKey") String scheduleKey
+    );
 }

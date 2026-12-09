@@ -15,6 +15,9 @@ import java.util.List;
 )
 public interface VehicleClient {
 
+    @GetMapping("/api/vehicles/active")
+    List<VehicleResponse> getActiveVehicles();
+
     @GetMapping("/api/vehicles/{id}")
     VehicleResponse getVehicleById(@PathVariable("id") Long id);
 

@@ -69,11 +69,12 @@ export default function TripsPage() {
     tripDate: todayIsoDate(),
     shift: 'S1',
     direction: 'TO_OFFICE',
+    maxCapacity: '',
   });
   const [previews, setPreviews] = useState([]);
-  const [selectedByArea, setSelectedByArea] = useState({});
+  const [selectedByBatch, setSelectedByBatch] = useState({});
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [batchBusyAreaId, setBatchBusyAreaId] = useState(null);
+  const [batchBusyKey, setBatchBusyKey] = useState(null);
   const [batchError, setBatchError] = useState('');
   const [batchSuccess, setBatchSuccess] = useState('');
 
@@ -150,20 +151,30 @@ export default function TripsPage() {
     }
   };
 
+  const getBatchKey = (group) =>
+    `${group.pickupAreaId}-${group.batchNumber || 1}`;
+
   const handlePreviewGroups = async (e) => {
     e.preventDefault();
     setPreviewLoading(true);
     setBatchError('');
     setBatchSuccess('');
     try {
-      const data = await tripApi.previewGroups(batchQuery);
+      const data = await tripApi.previewGroups({
+        tripDate: batchQuery.tripDate,
+        shift: batchQuery.shift,
+        direction: batchQuery.direction,
+        maxCapacity: batchQuery.maxCapacity
+          ? Number(batchQuery.maxCapacity)
+          : undefined,
+      });
       const list = Array.isArray(data) ? data : [];
       setPreviews(list);
       const initialSelections = {};
       list.forEach((group) => {
-        initialSelections[group.pickupAreaId] = [...group.employeeIds];
+        initialSelections[getBatchKey(group)] = [...group.employeeIds];
       });
-      setSelectedByArea(initialSelections);
+      setSelectedByBatch(initialSelections);
     } catch (err) {
       setBatchError(err.message);
     } finally {
@@ -171,25 +182,26 @@ export default function TripsPage() {
     }
   };
 
-  const toggleGroupEmployee = (areaId, empId) => {
-    setSelectedByArea((prev) => {
-      const current = prev[areaId] || [];
+  const toggleGroupEmployee = (batchKey, empId) => {
+    setSelectedByBatch((prev) => {
+      const current = prev[batchKey] || [];
       const exists = current.includes(empId);
       const updated = exists
         ? current.filter((id) => id !== empId)
         : [...current, empId];
-      return { ...prev, [areaId]: updated };
+      return { ...prev, [batchKey]: updated };
     });
   };
 
   const handleConfirmGroup = async (group) => {
-    const employeeIds = selectedByArea[group.pickupAreaId] || [];
+    const batchKey = getBatchKey(group);
+    const employeeIds = selectedByBatch[batchKey] || [];
     if (employeeIds.length === 0) {
       setBatchError('Select at least one employee before confirming a group.');
       return;
     }
 
-    setBatchBusyAreaId(group.pickupAreaId);
+    setBatchBusyKey(batchKey);
     setBatchError('');
     setBatchSuccess('');
     try {
@@ -200,9 +212,7 @@ export default function TripsPage() {
         pickupAreaId: group.pickupAreaId,
         employeeIds,
       });
-      setPreviews((prev) =>
-        prev.filter((g) => g.pickupAreaId !== group.pickupAreaId)
-      );
+      setPreviews((prev) => prev.filter((g) => getBatchKey(g) !== batchKey));
       setBatchSuccess(
         `Created Trip #${created.id} with ${created.passengerCount} passengers.`
       );
@@ -210,7 +220,7 @@ export default function TripsPage() {
     } catch (err) {
       setBatchError(err.message);
     } finally {
-      setBatchBusyAreaId(null);
+      setBatchBusyKey(null);
     }
   };
 
@@ -616,6 +626,19 @@ export default function TripsPage() {
               <option value="FROM_OFFICE">From Office</option>
             </select>
           </FormField>
+          <FormField label="Max Seats / Trip" htmlFor="batchCapacity">
+            <input
+              id="batchCapacity"
+              type="number"
+              min={1}
+              className="input"
+              placeholder="Auto (Fleet)"
+              value={batchQuery.maxCapacity}
+              onChange={(e) =>
+                setBatchQuery((q) => ({ ...q, maxCapacity: e.target.value }))
+              }
+            />
+          </FormField>
           <button
             type="submit"
             className="btn btn-primary"
@@ -656,12 +679,13 @@ export default function TripsPage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {previews.map((group) => {
               const area = areaById.get(group.pickupAreaId);
-              const selected = selectedByArea[group.pickupAreaId] || [];
-              const isBusy = batchBusyAreaId === group.pickupAreaId;
+              const batchKey = getBatchKey(group);
+              const selected = selectedByBatch[batchKey] || [];
+              const isBusy = batchBusyKey === batchKey;
 
               return (
                 <div
-                  key={group.pickupAreaId}
+                  key={batchKey}
                   className="card"
                   style={{ background: 'var(--surface-subtle)' }}
                 >
@@ -685,6 +709,14 @@ export default function TripsPage() {
                             ({area.areaCode})
                           </span>
                         )}
+                        {group.totalBatches > 1 && (
+                          <span
+                            className="badge badge-info"
+                            style={{ marginLeft: 8 }}
+                          >
+                            Batch {group.batchNumber} of {group.totalBatches}
+                          </span>
+                        )}
                         <div
                           style={{
                             fontSize: '0.79rem',
@@ -694,6 +726,11 @@ export default function TripsPage() {
                         >
                           {selected.length} of {group.employeeIds.length}{' '}
                           employees selected
+                          {group.suggestedVehicleNumber
+                            ? ` · Suggested vehicle: ${group.suggestedVehicleNumber} (${group.suggestedVehicleCapacity} seats)`
+                            : group.suggestedVehicleCapacity
+                              ? ` · Capacity limit: ${group.suggestedVehicleCapacity} seats`
+                              : ''}
                         </div>
                       </div>
 
@@ -701,7 +738,10 @@ export default function TripsPage() {
                         {group.requiresAdminReview && (
                           <span className="badge badge-warning">
                             <AlertTriangle size={12} />
-                            Small Batch Review
+                            {!group.suggestedVehicleId &&
+                            group.employeeIds.length > 2
+                              ? 'Needs Vehicle Review'
+                              : 'Needs Admin Review'}
                           </span>
                         )}
                         <button
@@ -751,7 +791,7 @@ export default function TripsPage() {
                               type="checkbox"
                               checked={checked}
                               onChange={() =>
-                                toggleGroupEmployee(group.pickupAreaId, empId)
+                                toggleGroupEmployee(batchKey, empId)
                               }
                             />
                             <span>

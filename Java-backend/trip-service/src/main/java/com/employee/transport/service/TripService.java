@@ -224,6 +224,15 @@ public class TripService {
                     "Employee is already assigned to this trip.");
         }
 
+        tripRepository.acquireScheduleLock(
+                "EMPLOYEE",
+                buildScheduleKey(
+                        employeeId,
+                        trip.getTripDate(),
+                        trip.getShift(),
+                        trip.getDirection()
+                ));
+
         boolean alreadyBooked =
                 tripPassengerRepository.existsActiveScheduleForEmployee(
                         employeeId,
@@ -345,9 +354,23 @@ public class TripService {
     @Transactional(readOnly = true)
     public List<TripGroupPreview> previewEmployeeGroups(
             LocalDate tripDate, String shift, String direction) {
+        return previewEmployeeGroups(tripDate, shift, direction, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<TripGroupPreview> previewEmployeeGroups(
+            LocalDate tripDate,
+            String shift,
+            String direction,
+            Integer requestedCapacity) {
 
         if (tripDate == null) {
             throw new IllegalArgumentException("Trip date is required.");
+        }
+
+        if (requestedCapacity != null && requestedCapacity <= 0) {
+            throw new IllegalArgumentException(
+                    "Max capacity must be greater than zero.");
         }
 
         validateShiftAndDirection(shift, direction);
@@ -361,6 +384,35 @@ public class TripService {
                         normalizedShift,
                         normalizedDirection
                 ));
+
+        List<VehicleResponse> activeVehicles = Optional
+                .ofNullable(vehicleClient.getActiveVehicles())
+                .orElse(List.of())
+                .stream()
+                .filter(v -> v != null
+                        && v.isActive()
+                        && v.getCapacity() != null
+                        && v.getCapacity() > 0)
+                .toList();
+
+        Integer maxFleetCapacity = activeVehicles.stream()
+                .map(VehicleResponse::getCapacity)
+                .max(Integer::compareTo)
+                .orElse(null);
+
+        Set<Long> assignedVehicleIds = new HashSet<>(
+                tripRepository.findAssignedVehicleIdsForSchedule(
+                        tripDate,
+                        normalizedShift,
+                        normalizedDirection
+                ));
+
+        List<VehicleResponse> availableVehicles = activeVehicles.stream()
+                .filter(v -> v.getId() != null && !assignedVehicleIds.contains(v.getId()))
+                .sorted(Comparator
+                        .comparing(VehicleResponse::getCapacity, Comparator.reverseOrder())
+                        .thenComparing(VehicleResponse::getId))
+                .collect(Collectors.toCollection(ArrayList::new));
 
         List<TripGroupPreview> groups = new ArrayList<>();
         List<PickupAreaResponse> pickupAreas =
@@ -378,14 +430,16 @@ public class TripService {
                 continue;
             }
 
-            TripGroupPreview group = new TripGroupPreview();
-            group.setTripDate(tripDate);
-            group.setShift(normalizedShift);
-            group.setDirection(normalizedDirection);
-            group.setPickupAreaId(area.getId());
-            group.setEmployeeIds(employeeIds);
-            group.setRequiresAdminReview(employeeIds.size() <= 2);
-            groups.add(group);
+            groups.addAll(splitAreaIntoBatches(
+                    tripDate,
+                    normalizedShift,
+                    normalizedDirection,
+                    area.getId(),
+                    employeeIds,
+                    requestedCapacity,
+                    availableVehicles,
+                    maxFleetCapacity
+            ));
         }
 
         return groups;
@@ -438,6 +492,17 @@ public class TripService {
                         EmployeeResponse::getId,
                         Function.identity(),
                         (a, b) -> a));
+
+        request.getEmployeeIds().stream()
+                .sorted()
+                .forEach(employeeId -> tripRepository.acquireScheduleLock(
+                        "EMPLOYEE",
+                        buildScheduleKey(
+                                employeeId,
+                                request.getTripDate(),
+                                normalizedShift,
+                                normalizedDirection
+                        )));
 
         for (Long employeeId : request.getEmployeeIds()) {
             EmployeeResponse employee = employeeMap.get(employeeId);
@@ -594,6 +659,23 @@ public class TripService {
                             + currentPassengers
                             + ", Capacity: " + vehicle.getCapacity());
         }
+
+        tripRepository.acquireScheduleLock(
+                "DRIVER",
+                buildScheduleKey(
+                        driverId,
+                        trip.getTripDate(),
+                        trip.getShift(),
+                        trip.getDirection()
+                ));
+        tripRepository.acquireScheduleLock(
+                "VEHICLE",
+                buildScheduleKey(
+                        vehicleId,
+                        trip.getTripDate(),
+                        trip.getShift(),
+                        trip.getDirection()
+                ));
 
         boolean driverAlreadyAssigned =
                 tripRepository
@@ -769,6 +851,127 @@ public class TripService {
         }
 
         return response;
+    }
+
+    private List<TripGroupPreview> splitAreaIntoBatches(
+            LocalDate tripDate,
+            String shift,
+            String direction,
+            Long pickupAreaId,
+            List<Long> employeeIds,
+            Integer requestedCapacity,
+            List<VehicleResponse> availableVehicles,
+            Integer maxFleetCapacity) {
+
+        record BatchSlice(List<Long> memberIds, VehicleResponse vehicle, Integer capHint) {}
+        List<BatchSlice> slices = new ArrayList<>();
+
+        if (requestedCapacity != null) {
+            for (int offset = 0; offset < employeeIds.size(); offset += requestedCapacity) {
+                int end = Math.min(offset + requestedCapacity, employeeIds.size());
+                List<Long> chunk = employeeIds.subList(offset, end);
+                VehicleResponse bestFit = popBestFitVehicle(
+                        availableVehicles, chunk.size(), requestedCapacity);
+                slices.add(new BatchSlice(
+                        List.copyOf(chunk),
+                        bestFit,
+                        bestFit != null ? bestFit.getCapacity() : requestedCapacity));
+            }
+        } else if (!availableVehicles.isEmpty() || maxFleetCapacity != null) {
+            int offset = 0;
+            while (offset < employeeIds.size()) {
+                int remaining = employeeIds.size() - offset;
+                VehicleResponse chosen = popVehicleForRemaining(availableVehicles, remaining);
+                int batchLimit = chosen != null ? chosen.getCapacity() : maxFleetCapacity;
+                int end = Math.min(offset + batchLimit, employeeIds.size());
+                List<Long> chunk = employeeIds.subList(offset, end);
+                slices.add(new BatchSlice(
+                        List.copyOf(chunk),
+                        chosen,
+                        chosen != null ? chosen.getCapacity() : maxFleetCapacity));
+                offset = end;
+            }
+        } else {
+            slices.add(new BatchSlice(List.copyOf(employeeIds), null, null));
+        }
+
+        int totalBatches = slices.size();
+        List<TripGroupPreview> previews = new ArrayList<>(totalBatches);
+        for (int i = 0; i < totalBatches; i++) {
+            BatchSlice slice = slices.get(i);
+            TripGroupPreview group = new TripGroupPreview();
+            group.setTripDate(tripDate);
+            group.setShift(shift);
+            group.setDirection(direction);
+            group.setPickupAreaId(pickupAreaId);
+            group.setEmployeeIds(slice.memberIds());
+            group.setRequiresAdminReview(
+                    slice.memberIds().size() <= 2 || slice.vehicle() == null
+            );
+            group.setBatchNumber(i + 1);
+            group.setTotalBatches(totalBatches);
+            if (slice.vehicle() != null) {
+                group.setSuggestedVehicleId(slice.vehicle().getId());
+                group.setSuggestedVehicleNumber(slice.vehicle().getVehicleNumber());
+                group.setSuggestedVehicleCapacity(slice.vehicle().getCapacity());
+            } else {
+                group.setSuggestedVehicleCapacity(slice.capHint());
+            }
+            previews.add(group);
+        }
+        return previews;
+    }
+
+    private VehicleResponse popBestFitVehicle(
+            List<VehicleResponse> availableVehicles,
+            int minCapacity,
+            int maxCapacity) {
+        VehicleResponse best = null;
+        int bestIndex = -1;
+        for (int i = 0; i < availableVehicles.size(); i++) {
+            VehicleResponse candidate = availableVehicles.get(i);
+            int cap = candidate.getCapacity();
+            if (cap >= minCapacity && cap <= maxCapacity) {
+                if (best == null || cap < best.getCapacity()) {
+                    best = candidate;
+                    bestIndex = i;
+                }
+            }
+        }
+        if (bestIndex >= 0) {
+            availableVehicles.remove(bestIndex);
+        }
+        return best;
+    }
+
+    private VehicleResponse popVehicleForRemaining(
+            List<VehicleResponse> availableVehicles,
+            int remaining) {
+        if (availableVehicles.isEmpty()) {
+            return null;
+        }
+        VehicleResponse bestFit = null;
+        int bestFitIdx = -1;
+        for (int i = 0; i < availableVehicles.size(); i++) {
+            VehicleResponse candidate = availableVehicles.get(i);
+            if (candidate.getCapacity() >= remaining) {
+                if (bestFit == null || candidate.getCapacity() < bestFit.getCapacity()) {
+                    bestFit = candidate;
+                    bestFitIdx = i;
+                }
+            }
+        }
+        if (bestFitIdx >= 0) {
+            availableVehicles.remove(bestFitIdx);
+            return bestFit;
+        }
+        // Sorted descending by capacity, so index 0 maximizes passenger grouping per vehicle
+        return availableVehicles.remove(0);
+    }
+
+    private String buildScheduleKey(
+            Long resourceId, LocalDate tripDate, String shift, String direction) {
+        return resourceId + ":" + tripDate + ":" + shift + ":" + direction;
     }
 
     private EmployeeResponse requireActiveEmployeeByCode(String employeeCode) {

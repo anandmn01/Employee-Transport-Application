@@ -69,11 +69,25 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<Map<String, Object>> handleDataIntegrityViolation(
             DataIntegrityViolationException exception) {
-        return buildError(
-                HttpStatus.CONFLICT,
-                "This operation conflicts with existing database records. "
-                        + "Please check the employee assignment and try again.",
-                null);
+        Throwable root = exception.getMostSpecificCause();
+        String details = root != null && root.getMessage() != null
+                ? root.getMessage().toLowerCase()
+                : "";
+        String message;
+        if (details.contains("uk_trips_driver_schedule_active")) {
+            message = "Driver is already assigned to another trip "
+                    + "with the same date, shift and direction.";
+        } else if (details.contains("uk_trips_vehicle_schedule_active")) {
+            message = "Vehicle is already assigned to another trip "
+                    + "with the same date, shift and direction.";
+        } else if (details.contains("uk_employee_trip_schedule_active")) {
+            message = "Employee is already assigned to another active trip "
+                    + "with the same date, shift and direction.";
+        } else {
+            message = "This operation conflicts with existing database records. "
+                    + "Please check the assignment and try again.";
+        }
+        return buildError(HttpStatus.CONFLICT, message, null);
     }
 
     @ExceptionHandler(FeignException.class)

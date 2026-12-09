@@ -129,9 +129,11 @@ public class TripController {
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
             LocalDate tripDate,
             @RequestParam String shift,
-            @RequestParam String direction) {
+            @RequestParam String direction,
+            @RequestParam(required = false) Integer maxCapacity) {
         return ResponseEntity.ok(
-                tripService.previewEmployeeGroups(tripDate, shift, direction));
+                tripService.previewEmployeeGroups(
+                        tripDate, shift, direction, maxCapacity));
     }
 
     @PostMapping("/confirm-group")

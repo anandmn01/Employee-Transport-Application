@@ -20,4 +20,9 @@ public class TripGroupPreview {
     private Long pickupAreaId;
     private List<Long> employeeIds;
     private boolean requiresAdminReview;
+    private int batchNumber = 1;
+    private int totalBatches = 1;
+    private Long suggestedVehicleId;
+    private String suggestedVehicleNumber;
+    private Integer suggestedVehicleCapacity;
 }
