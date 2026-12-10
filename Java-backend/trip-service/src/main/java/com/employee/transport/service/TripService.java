@@ -1,18 +1,27 @@
 package com.employee.transport.service;
 
-import com.employee.transport.client.DriverClient;
-import com.employee.transport.client.EmployeeClient;
-import com.employee.transport.client.PickupAreaClient;
-import com.employee.transport.client.VehicleClient;
+import com.employee.transport.client.ResilientDownstreamClient;
 import com.employee.transport.dto.*;
 import com.employee.transport.entity.Trip;
 import com.employee.transport.entity.TripPassenger;
+import com.employee.transport.messaging.OutboxPublisher;
+import com.employee.transport.repository.OutboxEventRepository;
+import com.employee.transport.repository.TripAuditLogRepository;
 import com.employee.transport.repository.TripPassengerRepository;
 import com.employee.transport.repository.TripRepository;
 import feign.FeignException;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
@@ -27,10 +36,12 @@ public class TripService {
     private final TripRepository tripRepository;
     private final TripPassengerRepository tripPassengerRepository;
 
-    private final EmployeeClient employeeClient;
-    private final DriverClient driverClient;
-    private final VehicleClient vehicleClient;
-    private final PickupAreaClient pickupAreaClient;
+    private final ResilientDownstreamClient downstreamClient;
+    private final TripCacheService tripCacheService;
+    private final OutboxPublisher outboxPublisher;
+    private final OutboxEventRepository outboxEventRepository;
+    private final TripAuditLogRepository tripAuditLogRepository;
+    private final MeterRegistry meterRegistry;
 
     @Transactional(readOnly = true)
     public List<TripResponse> getAllTrips() {
@@ -41,34 +52,53 @@ public class TripService {
     public List<TripResponse> getTripsFiltered(
             LocalDate tripDate, String shift, String status) {
 
-        String normalizedShift = shift != null && !shift.isBlank()
-                ? shift.trim().toUpperCase(Locale.ROOT)
-                : null;
-        String normalizedStatus = status != null && !status.isBlank()
-                ? status.trim().toUpperCase(Locale.ROOT)
-                : null;
+        Specification<Trip> spec = buildTripFilterSpecification(tripDate, shift, status);
+        List<Trip> trips = tripRepository.findAll(
+                spec,
+                Sort.by(Sort.Direction.DESC, "tripDate", "id"));
+        return mapToResponses(trips);
+    }
 
-        List<Trip> trips;
-        if (tripDate != null && normalizedShift != null && normalizedStatus != null) {
-            trips = tripRepository.findByTripDateAndShiftAndStatus(
-                    tripDate, normalizedShift, normalizedStatus);
-        } else if (tripDate != null && normalizedShift != null) {
-            trips = tripRepository.findByTripDateAndShift(tripDate, normalizedShift);
-        } else if (tripDate != null && normalizedStatus != null) {
-            trips = tripRepository.findByTripDateAndStatus(tripDate, normalizedStatus);
-        } else if (normalizedShift != null && normalizedStatus != null) {
-            trips = tripRepository.findByShiftAndStatus(normalizedShift, normalizedStatus);
-        } else if (tripDate != null) {
-            trips = tripRepository.findByTripDate(tripDate);
-        } else if (normalizedShift != null) {
-            trips = tripRepository.findByShift(normalizedShift);
-        } else if (normalizedStatus != null) {
-            trips = tripRepository.findByStatus(normalizedStatus);
-        } else {
-            trips = tripRepository.findAll();
+    @Transactional(readOnly = true)
+    public Page<TripResponse> getTripsPage(
+            LocalDate tripDate,
+            String shift,
+            String status,
+            int page,
+            int size,
+            String sortBy,
+            String direction) {
+
+        if (page < 0) {
+            throw new IllegalArgumentException("Page number must be zero or greater.");
+        }
+        if (size < 1 || size > 100) {
+            throw new IllegalArgumentException("Page size must be between 1 and 100.");
+        }
+        if (!List.of("id", "tripDate", "shift", "status", "direction", "pickupAreaId")
+                .contains(sortBy)) {
+            throw new IllegalArgumentException(
+                    "Invalid sort field. Allowed fields: id, tripDate, shift, status, direction, pickupAreaId.");
+        }
+        if (direction == null
+                || (!"asc".equalsIgnoreCase(direction) && !"desc".equalsIgnoreCase(direction))) {
+            throw new IllegalArgumentException(
+                    "Invalid sort direction. Allowed values: asc, desc.");
         }
 
-        return mapToResponses(trips);
+        Sort.Direction sortDirection = "desc".equalsIgnoreCase(direction)
+                ? Sort.Direction.DESC
+                : Sort.Direction.ASC;
+        Pageable pageable = PageRequest.of(
+                page,
+                size,
+                Sort.by(sortDirection, sortBy).and(Sort.by(sortDirection, "id")));
+
+        Page<Trip> tripPage = tripRepository.findAll(
+                buildTripFilterSpecification(tripDate, shift, status),
+                pageable);
+        List<TripResponse> mapped = mapToResponses(tripPage.getContent());
+        return new PageImpl<>(mapped, pageable, tripPage.getTotalElements());
     }
 
     @Transactional(readOnly = true)
@@ -78,6 +108,98 @@ public class TripService {
         List<Trip> trips = tripPassengerRepository
                 .findActiveTripsByEmployeeId(employee.getId());
         return mapToResponses(trips);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<TripResponse> getMyTripsPage(String employeeCode, int page, int size) {
+        if (page < 0) {
+            throw new IllegalArgumentException("Page number must be zero or greater.");
+        }
+        if (size < 1 || size > 100) {
+            throw new IllegalArgumentException("Page size must be between 1 and 100.");
+        }
+
+        EmployeeResponse employee = requireActiveEmployeeByCode(employeeCode);
+        Pageable pageable = PageRequest.of(page, size);
+        Page<Trip> tripPage = tripPassengerRepository
+                .findActiveTripsPageByEmployeeId(employee.getId(), pageable);
+        List<TripResponse> mapped = mapToResponses(tripPage.getContent());
+        return new PageImpl<>(mapped, pageable, tripPage.getTotalElements());
+    }
+
+    @Transactional(readOnly = true)
+    public TripStatsResponse getTripStats() {
+        return tripCacheService.getTripStatsCached();
+    }
+
+    @Transactional(readOnly = true)
+    @Cacheable(
+            cacheNames = "trips:availability",
+            key = "#tripDate + ':' + #shift.trim().toUpperCase() + ':' + #direction.trim().toUpperCase()",
+            condition = "#tripDate != null && #shift != null && #direction != null"
+    )
+    public ScheduleAvailabilityResponse getScheduleAvailability(
+            LocalDate tripDate, String shift, String direction) {
+        if (tripDate == null) {
+            throw new IllegalArgumentException("Trip date is required.");
+        }
+        validateShiftAndDirection(shift, direction);
+        String normalizedShift = shift.trim().toUpperCase(Locale.ROOT);
+        String normalizedDirection = direction.trim().toUpperCase(Locale.ROOT);
+
+        Set<Long> bookedDrivers = new HashSet<>(
+                tripRepository.findAssignedDriverIdsForSchedule(
+                        tripDate, normalizedShift, normalizedDirection));
+        Set<Long> bookedVehicles = new HashSet<>(
+                tripRepository.findAssignedVehicleIdsForSchedule(
+                        tripDate, normalizedShift, normalizedDirection));
+
+        List<DriverResponse> drivers = downstreamClient.getActiveDriversSafe().stream()
+                .filter(d -> d != null && d.isActive()
+                        && d.getId() != null && !bookedDrivers.contains(d.getId()))
+                .toList();
+
+        List<VehicleResponse> vehicles = downstreamClient.getActiveVehiclesSafe().stream()
+                .filter(v -> v != null && v.isActive()
+                        && v.getId() != null && !bookedVehicles.contains(v.getId()))
+                .toList();
+
+        boolean degraded = drivers.isEmpty() && vehicles.isEmpty();
+        return new ScheduleAvailabilityResponse(
+                tripDate, normalizedShift, normalizedDirection,
+                drivers.size(), vehicles.size(), drivers, vehicles, degraded);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> getRecentOutboxAndAudit() {
+        return Map.of(
+                "outboxEvents", outboxEventRepository.findTop50ByOrderByCreatedAtDesc(),
+                "auditLogs", tripAuditLogRepository.findTop50ByOrderByCreatedAtDesc()
+        );
+    }
+
+    private Specification<Trip> buildTripFilterSpecification(
+            LocalDate tripDate, String shift, String status) {
+        String normalizedShift = shift != null && !shift.isBlank()
+                ? shift.trim().toUpperCase(Locale.ROOT)
+                : null;
+        String normalizedStatus = status != null && !status.isBlank()
+                ? status.trim().toUpperCase(Locale.ROOT)
+                : null;
+
+        return (root, query, cb) -> {
+            List<jakarta.persistence.criteria.Predicate> predicates = new ArrayList<>();
+            if (tripDate != null) {
+                predicates.add(cb.equal(root.get("tripDate"), tripDate));
+            }
+            if (normalizedShift != null) {
+                predicates.add(cb.equal(root.get("shift"), normalizedShift));
+            }
+            if (normalizedStatus != null) {
+                predicates.add(cb.equal(root.get("status"), normalizedStatus));
+            }
+            return cb.and(predicates.toArray(jakarta.persistence.criteria.Predicate[]::new));
+        };
     }
 
     @Transactional(readOnly = true)
@@ -155,10 +277,12 @@ public class TripService {
         trip.setPickupAreaId(pickupArea.getId());
         trip.setStatus("PLANNING");
 
-        return mapToResponse(tripRepository.save(trip));
+        Trip saved = tripRepository.save(trip);
+        tripCacheService.evictTripCaches();
+        return mapToResponse(saved);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 15)
     public TripResponse assignDriverAndVehicle(
             Long tripId,
             Long driverId,
@@ -184,10 +308,28 @@ public class TripService {
         trip.setDriverId(driverId);
         trip.setVehicleId(vehicleId);
 
-        return mapToResponse(tripRepository.save(trip));
+        Trip saved = tripRepository.save(trip);
+        outboxPublisher.enqueue(
+                "TRIP",
+                String.valueOf(saved.getId()),
+                "DriverAssigned",
+                OutboxPublisher.TRIP_EVENTS_TOPIC,
+                "trip-" + saved.getId(),
+                Map.of(
+                        "tripId", saved.getId(),
+                        "tripDate", saved.getTripDate().toString(),
+                        "shift", saved.getShift(),
+                        "direction", saved.getDirection(),
+                        "driverId", driverId,
+                        "vehicleId", vehicleId
+                )
+        );
+        tripCacheService.evictTripCaches();
+        meterRegistry.counter("etms.trips.driver_assigned").increment();
+        return mapToResponse(saved);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 15)
     public TripResponse assignEmployeeToTrip(
             Long tripId, Long employeeId) {
 
@@ -206,7 +348,7 @@ public class TripService {
                     "Employees can only be assigned to PLANNING trips.");
         }
 
-        EmployeeResponse employee = employeeClient.getEmployeeById(employeeId);
+        EmployeeResponse employee = downstreamClient.getEmployeeByIdStrict(employeeId);
 
         if (employee == null || !employee.isActive()) {
             throw new IllegalArgumentException(
@@ -249,7 +391,7 @@ public class TripService {
 
         if (trip.getVehicleId() != null) {
             VehicleResponse vehicle =
-                    vehicleClient.getVehicleById(trip.getVehicleId());
+                    downstreamClient.getVehicleForAssignment(trip.getVehicleId());
 
             if (vehicle == null || !vehicle.isActive()) {
                 throw new IllegalArgumentException(
@@ -273,6 +415,7 @@ public class TripService {
         passenger.setEmployeeId(employeeId);
 
         tripPassengerRepository.save(passenger);
+        tripCacheService.evictTripCaches();
 
         return mapToResponse(trip);
     }
@@ -305,6 +448,7 @@ public class TripService {
 
         tripPassengerRepository.delete(passenger);
         tripPassengerRepository.flush();
+        tripCacheService.evictTripCaches();
 
         return mapToResponse(trip);
     }
@@ -348,7 +492,7 @@ public class TripService {
             return List.of();
         }
 
-        return employeeClient.getEmployeesByIds(employeeIds);
+        return downstreamClient.getEmployeesByIdsStrict(employeeIds);
     }
 
     @Transactional(readOnly = true)
@@ -386,7 +530,7 @@ public class TripService {
                 ));
 
         List<VehicleResponse> activeVehicles = Optional
-                .ofNullable(vehicleClient.getActiveVehicles())
+                .ofNullable(downstreamClient.getActiveVehiclesSafe())
                 .orElse(List.of())
                 .stream()
                 .filter(v -> v != null
@@ -416,11 +560,11 @@ public class TripService {
 
         List<TripGroupPreview> groups = new ArrayList<>();
         List<PickupAreaResponse> pickupAreas =
-                pickupAreaClient.getActivePickupAreas();
+                downstreamClient.getActivePickupAreas();
 
         for (PickupAreaResponse area : pickupAreas) {
             List<Long> employeeIds =
-                    employeeClient.getActiveEmployeesByPickupArea(area.getId())
+                    downstreamClient.getActiveEmployeesByPickupArea(area.getId())
                             .stream()
                             .map(EmployeeResponse::getId)
                             .filter(employeeId -> !bookedEmployeeIds.contains(employeeId))
@@ -445,7 +589,7 @@ public class TripService {
         return groups;
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 15)
     public TripResponse confirmEmployeeGroup(
             TripGroupConfirmRequest request) {
 
@@ -486,7 +630,7 @@ public class TripService {
                 request.getDirection().trim().toUpperCase(Locale.ROOT);
 
         List<EmployeeResponse> employees =
-                employeeClient.getEmployeesByIds(request.getEmployeeIds());
+                downstreamClient.getEmployeesByIdsStrict(request.getEmployeeIds());
         Map<Long, EmployeeResponse> employeeMap = employees.stream()
                 .collect(Collectors.toMap(
                         EmployeeResponse::getId,
@@ -553,10 +697,28 @@ public class TripService {
         }
         tripPassengerRepository.saveAll(passengers);
 
+        outboxPublisher.enqueue(
+                "TRIP",
+                String.valueOf(savedTrip.getId()),
+                "TripConfirmed",
+                OutboxPublisher.TRIP_EVENTS_TOPIC,
+                "trip-" + savedTrip.getId(),
+                Map.of(
+                        "tripId", savedTrip.getId(),
+                        "tripDate", savedTrip.getTripDate().toString(),
+                        "shift", savedTrip.getShift(),
+                        "direction", savedTrip.getDirection(),
+                        "pickupAreaId", savedTrip.getPickupAreaId(),
+                        "passengerCount", passengers.size()
+                )
+        );
+        tripCacheService.evictTripCaches();
+        meterRegistry.counter("etms.trips.confirmed").increment();
+
         return mapToResponse(savedTrip);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 15)
     public TripResponse updateTripStatus(
             Long tripId, String requestedStatus) {
 
@@ -619,6 +781,7 @@ public class TripService {
 
         trip.setStatus(newStatus);
 
+        int releasedPassengers = 0;
         if ("CANCELLED".equals(newStatus)) {
             List<TripPassenger> passengers =
                     tripPassengerRepository.findByTripIdAndIsActiveTrue(tripId);
@@ -626,16 +789,37 @@ public class TripService {
                 passenger.setActive(false);
             }
             tripPassengerRepository.saveAll(passengers);
+            releasedPassengers = passengers.size();
         }
 
-        return mapToResponse(tripRepository.save(trip));
+        Trip savedTrip = tripRepository.save(trip);
+        if ("CANCELLED".equals(newStatus)) {
+            outboxPublisher.enqueue(
+                    "TRIP",
+                    String.valueOf(savedTrip.getId()),
+                    "TripCancelled",
+                    OutboxPublisher.TRIP_EVENTS_TOPIC,
+                    "trip-" + savedTrip.getId(),
+                    Map.of(
+                            "tripId", savedTrip.getId(),
+                            "tripDate", savedTrip.getTripDate().toString(),
+                            "shift", savedTrip.getShift(),
+                            "direction", savedTrip.getDirection(),
+                            "releasedPassengers", releasedPassengers
+                    )
+            );
+        }
+        tripCacheService.evictTripCaches();
+        meterRegistry.counter("etms.trips.status_changed", "status", newStatus).increment();
+
+        return mapToResponse(savedTrip);
     }
 
     private void validateDriverAndVehicleForAssignment(
             Trip trip, Long driverId, Long vehicleId) {
 
-        DriverResponse driver = driverClient.getDriverById(driverId);
-        VehicleResponse vehicle = vehicleClient.getVehicleById(vehicleId);
+        DriverResponse driver = downstreamClient.getDriverForAssignment(driverId);
+        VehicleResponse vehicle = downstreamClient.getVehicleForAssignment(vehicleId);
 
         if (driver == null || !driver.isActive()) {
             throw new IllegalStateException(
@@ -741,7 +925,7 @@ public class TripService {
 
         Map<Long, PickupAreaResponse> areaMap = areaIds.isEmpty()
                 ? Map.of()
-                : pickupAreaClient.getPickupAreasByIds(areaIds).stream()
+                : downstreamClient.getPickupAreasByIdsSafe(areaIds).stream()
                         .collect(Collectors.toMap(
                                 PickupAreaResponse::getId,
                                 Function.identity(),
@@ -749,7 +933,7 @@ public class TripService {
 
         Map<Long, DriverResponse> driverMap = driverIds.isEmpty()
                 ? Map.of()
-                : driverClient.getDriversByIds(driverIds).stream()
+                : downstreamClient.getDriversByIdsSafe(driverIds).stream()
                         .collect(Collectors.toMap(
                                 DriverResponse::getId,
                                 Function.identity(),
@@ -757,7 +941,7 @@ public class TripService {
 
         Map<Long, VehicleResponse> vehicleMap = vehicleIds.isEmpty()
                 ? Map.of()
-                : vehicleClient.getVehiclesByIds(vehicleIds).stream()
+                : downstreamClient.getVehiclesByIdsSafe(vehicleIds).stream()
                         .collect(Collectors.toMap(
                                 VehicleResponse::getId,
                                 Function.identity(),
@@ -781,32 +965,17 @@ public class TripService {
     }
 
     private TripResponse mapToResponse(Trip trip) {
-        PickupAreaResponse area = null;
-        if (trip.getPickupAreaId() != null) {
-            try {
-                area = pickupAreaClient.getPickupAreaById(trip.getPickupAreaId());
-            } catch (FeignException.NotFound ignored) {
-                area = null;
-            }
-        }
+        PickupAreaResponse area = trip.getPickupAreaId() != null
+                ? downstreamClient.getPickupAreaByIdSafe(trip.getPickupAreaId())
+                : null;
 
-        DriverResponse driver = null;
-        if (trip.getDriverId() != null) {
-            try {
-                driver = driverClient.getDriverById(trip.getDriverId());
-            } catch (FeignException.NotFound ignored) {
-                driver = null;
-            }
-        }
+        DriverResponse driver = trip.getDriverId() != null
+                ? downstreamClient.getDriverByIdSafe(trip.getDriverId())
+                : null;
 
-        VehicleResponse vehicle = null;
-        if (trip.getVehicleId() != null) {
-            try {
-                vehicle = vehicleClient.getVehicleById(trip.getVehicleId());
-            } catch (FeignException.NotFound ignored) {
-                vehicle = null;
-            }
-        }
+        VehicleResponse vehicle = trip.getVehicleId() != null
+                ? downstreamClient.getVehicleByIdSafe(trip.getVehicleId())
+                : null;
 
         long passengerCount = trip.getId() != null
                 ? tripPassengerRepository.countByTripId(trip.getId())
@@ -975,7 +1144,7 @@ public class TripService {
     }
 
     private EmployeeResponse requireActiveEmployeeByCode(String employeeCode) {
-        EmployeeResponse employee = employeeClient.getEmployeeByCode(employeeCode);
+        EmployeeResponse employee = downstreamClient.getEmployeeByCode(employeeCode);
         if (employee == null) {
             throw new IllegalArgumentException(
                     "Employee not found with code: " + employeeCode);
@@ -993,7 +1162,7 @@ public class TripService {
         }
 
         try {
-            PickupAreaResponse area = pickupAreaClient.getPickupAreaById(pickupAreaId);
+            PickupAreaResponse area = downstreamClient.getPickupAreaByIdStrict(pickupAreaId);
             if (area == null || !area.isActive()) {
                 throw new IllegalArgumentException(
                         "Pickup area not found or inactive with ID: " + pickupAreaId);

@@ -12,6 +12,11 @@ export const authApi = {
       skipAuth: true,
     }),
 
+  logout: () =>
+    apiRequest('/api/auth/logout', {
+      method: 'POST',
+    }),
+
   bootstrapAdmin: (bootstrapSecret, password) =>
     apiRequest('/api/auth/bootstrap-admin', {
       method: 'POST',
@@ -104,7 +109,13 @@ export const vehicleApi = {
 
 export const tripApi = {
   getFiltered: (params) => apiRequest('/api/trips', { query: params }),
+  getPage: (params) => apiRequest('/api/trips/page', { query: params }),
+  getStats: () => apiRequest('/api/trips/stats'),
+  getAvailability: (params) =>
+    apiRequest('/api/trips/availability', { query: params }),
+  getOutbox: () => apiRequest('/api/trips/outbox'),
   getMyTrips: () => apiRequest('/api/trips/my'),
+  getMyTripsPage: (params) => apiRequest('/api/trips/my/page', { query: params }),
   getById: (id) => apiRequest(`/api/trips/${id}`),
   getPassengers: (tripId) => apiRequest(`/api/trips/${tripId}/passengers`),
   create: (payload) =>

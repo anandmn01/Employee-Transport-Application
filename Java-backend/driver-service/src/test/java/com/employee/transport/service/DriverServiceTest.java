@@ -1,6 +1,7 @@
 package com.employee.transport.service;
 
 import com.employee.transport.entity.Driver;
+import com.employee.transport.messaging.FleetEventPublisher;
 import com.employee.transport.repository.DriverRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -25,6 +26,12 @@ class DriverServiceTest {
     @Mock
     private DriverRepository driverRepository;
 
+    @Mock
+    private DriverReadCache driverReadCache;
+
+    @Mock
+    private FleetEventPublisher fleetEventPublisher;
+
     @InjectMocks
     private DriverService driverService;
 
@@ -43,6 +50,8 @@ class DriverServiceTest {
         assertEquals("DRV-101", result.getDriverCode());
         assertTrue(result.isActive());
         verify(driverRepository).save(driver);
+        verify(driverReadCache).evictAll();
+        verify(fleetEventPublisher).publishDriverChanged(1L, "DRV-101", true);
     }
 
     @Test

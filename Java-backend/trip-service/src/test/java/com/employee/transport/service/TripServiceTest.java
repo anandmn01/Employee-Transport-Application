@@ -3,25 +3,38 @@ package com.employee.transport.service;
 import com.employee.transport.client.DriverClient;
 import com.employee.transport.client.EmployeeClient;
 import com.employee.transport.client.PickupAreaClient;
+import com.employee.transport.client.ResilientDownstreamClient;
 import com.employee.transport.client.VehicleClient;
 import com.employee.transport.dto.DriverResponse;
 import com.employee.transport.dto.EmployeeResponse;
 import com.employee.transport.dto.PickupAreaResponse;
+import com.employee.transport.dto.ScheduleAvailabilityResponse;
 import com.employee.transport.dto.TripGroupConfirmRequest;
 import com.employee.transport.dto.TripGroupPreview;
 import com.employee.transport.dto.TripResponse;
+import com.employee.transport.dto.TripStatsResponse;
 import com.employee.transport.dto.VehicleResponse;
 import com.employee.transport.entity.Trip;
 import com.employee.transport.entity.TripPassenger;
+import com.employee.transport.messaging.OutboxPublisher;
+import com.employee.transport.repository.OutboxEventRepository;
+import com.employee.transport.repository.TripAuditLogRepository;
 import com.employee.transport.repository.TripPassengerRepository;
 import com.employee.transport.repository.TripRepository;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.cache.CacheManager;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -54,8 +67,33 @@ class TripServiceTest {
     @Mock
     private PickupAreaClient pickupAreaClient;
 
-    @InjectMocks
+    @Mock
+    private OutboxPublisher outboxPublisher;
+
+    @Mock
+    private OutboxEventRepository outboxEventRepository;
+
+    @Mock
+    private TripAuditLogRepository tripAuditLogRepository;
+
+    @Mock
+    private ObjectProvider<CacheManager> cacheManagerProvider;
+
     private TripService tripService;
+
+    @BeforeEach
+    void setUp() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        ResilientDownstreamClient downstreamClient = new ResilientDownstreamClient(
+                employeeClient, driverClient, vehicleClient, pickupAreaClient,
+                cacheManagerProvider, meterRegistry);
+        TripCacheService cacheService = new TripCacheService(tripRepository);
+        tripService = new TripService(
+                tripRepository, tripPassengerRepository,
+                downstreamClient, cacheService,
+                outboxPublisher, outboxEventRepository,
+                tripAuditLogRepository, meterRegistry);
+    }
 
     @Test
     void getAllTripsBatchesLookupsAndIncludesDriverPhoneAndPassengerCount() {
@@ -242,6 +280,9 @@ class TripServiceTest {
         ArgumentCaptor<List<TripPassenger>> paxCaptor = ArgumentCaptor.forClass(List.class);
         verify(tripPassengerRepository).saveAll(paxCaptor.capture());
         assertEquals(2, paxCaptor.getValue().size());
+        verify(outboxPublisher).enqueue(
+                eq("TRIP"), eq("55"), eq("TripConfirmed"),
+                eq(OutboxPublisher.TRIP_EVENTS_TOPIC), eq("trip-55"), anyMap());
     }
 
     @Test
@@ -549,5 +590,68 @@ class TripServiceTest {
         trip.setVehicleId(vehicleId);
         trip.setStatus(status);
         return trip;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void getTripsPageAndMyTripsPageReturnPaginatedBatchedResponses() {
+        Trip t1 = buildTrip(11L, 10L, 20L, 30L, "ASSIGNED");
+        when(tripRepository.findAll(any(Specification.class), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(t1)));
+        when(pickupAreaClient.getPickupAreasByIds(List.of(10L))).thenReturn(List.of(
+                new PickupAreaResponse(10L, "AREA-1", "Sector 24", "Desc", true)));
+        when(driverClient.getDriversByIds(List.of(20L))).thenReturn(List.of(
+                new DriverResponse(20L, "DRV-1", "Rahul", "9876543210", "DL1", true)));
+        when(vehicleClient.getVehiclesByIds(List.of(30L))).thenReturn(List.of(
+                new VehicleResponse(30L, "KA01AB1234", "SUV", 6, true)));
+        when(tripPassengerRepository.countActiveByTripIds(List.of(11L)))
+                .thenReturn(List.<Object[]>of(new Object[]{11L, 4L}));
+
+        Page<TripResponse> adminPage = tripService.getTripsPage(
+                LocalDate.of(2026, 12, 10), "S1", "ASSIGNED", 0, 10, "tripDate", "desc");
+        assertEquals(1, adminPage.getTotalElements());
+        assertEquals(4L, adminPage.getContent().get(0).getPassengerCount());
+
+        EmployeeResponse emp = buildEmployee(99L, "EMP-99", 10L, true);
+        when(employeeClient.getEmployeeByCode("EMP-99")).thenReturn(emp);
+        when(tripPassengerRepository.findActiveTripsPageByEmployeeId(eq(99L), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(t1)));
+
+        Page<TripResponse> myPage = tripService.getMyTripsPage("EMP-99", 0, 10);
+        assertEquals(1, myPage.getTotalElements());
+        assertEquals("Rahul", myPage.getContent().get(0).getDriverName());
+    }
+
+    @Test
+    void getTripStatsAndScheduleAvailabilityAggregateCorrectly() {
+        when(tripRepository.countTripsGroupedByStatus()).thenReturn(List.of(
+                new Object[]{"PLANNING", 2L},
+                new Object[]{"ASSIGNED", 3L},
+                new Object[]{"COMPLETED", 5L}
+        ));
+        TripStatsResponse stats = tripService.getTripStats();
+        assertEquals(10L, stats.getTotalTrips());
+        assertEquals(2L, stats.getPlanningCount());
+        assertEquals(3L, stats.getAssignedCount());
+        assertEquals(5L, stats.getCompletedCount());
+
+        LocalDate date = LocalDate.of(2026, 12, 10);
+        when(tripRepository.findAssignedDriverIdsForSchedule(date, "S1", "TO_OFFICE"))
+                .thenReturn(List.of(20L));
+        when(tripRepository.findAssignedVehicleIdsForSchedule(date, "S1", "TO_OFFICE"))
+                .thenReturn(List.of(30L));
+        when(driverClient.getActiveDrivers()).thenReturn(List.of(
+                new DriverResponse(20L, "DRV-1", "Busy", "9999999999", "DL1", true),
+                new DriverResponse(21L, "DRV-2", "Free", "8888888888", "DL2", true)));
+        when(vehicleClient.getActiveVehicles()).thenReturn(List.of(
+                new VehicleResponse(30L, "V1", "SUV", 4, true),
+                new VehicleResponse(31L, "V2", "Van", 8, true)));
+
+        ScheduleAvailabilityResponse availability =
+                tripService.getScheduleAvailability(date, "s1", "to_office");
+        assertEquals(1, availability.getAvailableDriverCount());
+        assertEquals(1, availability.getAvailableVehicleCount());
+        assertEquals(21L, availability.getAvailableDrivers().get(0).getId());
+        assertEquals(31L, availability.getAvailableVehicles().get(0).getId());
     }
 }

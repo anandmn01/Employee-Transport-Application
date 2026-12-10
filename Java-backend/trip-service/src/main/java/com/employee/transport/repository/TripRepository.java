@@ -3,6 +3,7 @@ package com.employee.transport.repository;
 import com.employee.transport.entity.Trip;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -11,7 +12,7 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
-public interface TripRepository extends JpaRepository<Trip, Long> {
+public interface TripRepository extends JpaRepository<Trip, Long>, JpaSpecificationExecutor<Trip> {
 
     List<Trip> findByTripDate(LocalDate tripDate);
 
@@ -54,6 +55,21 @@ public interface TripRepository extends JpaRepository<Trip, Long> {
     );
 
     @Query("""
+        SELECT DISTINCT t.driverId
+        FROM Trip t
+        WHERE t.driverId IS NOT NULL
+          AND t.tripDate = :tripDate
+          AND t.shift = :shift
+          AND t.direction = :direction
+          AND t.status <> 'CANCELLED'
+    """)
+    List<Long> findAssignedDriverIdsForSchedule(
+            @Param("tripDate") LocalDate tripDate,
+            @Param("shift") String shift,
+            @Param("direction") String direction
+    );
+
+    @Query("""
         SELECT DISTINCT t.vehicleId
         FROM Trip t
         WHERE t.vehicleId IS NOT NULL
@@ -67,6 +83,13 @@ public interface TripRepository extends JpaRepository<Trip, Long> {
             @Param("shift") String shift,
             @Param("direction") String direction
     );
+
+    @Query("""
+        SELECT t.status, COUNT(t)
+        FROM Trip t
+        GROUP BY t.status
+    """)
+    List<Object[]> countTripsGroupedByStatus();
 
     @Query(
         value = "SELECT pg_advisory_xact_lock(hashtext(:resourceScope), hashtext(:scheduleKey)) IS NULL",

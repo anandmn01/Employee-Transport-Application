@@ -1,14 +1,17 @@
 package com.employee.transport.controller;
 
 import com.employee.transport.dto.EmployeeResponse;
+import com.employee.transport.dto.ScheduleAvailabilityResponse;
 import com.employee.transport.dto.TripCreateRequest;
 import com.employee.transport.dto.TripGroupConfirmRequest;
 import com.employee.transport.dto.TripGroupPreview;
 import com.employee.transport.dto.TripResponse;
+import com.employee.transport.dto.TripStatsResponse;
 import com.employee.transport.dto.TripStatusUpdateRequest;
 import com.employee.transport.service.TripService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Page;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -16,6 +19,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/trips")
@@ -35,11 +39,56 @@ public class TripController {
                 tripService.getTripsFiltered(tripDate, shift, status));
     }
 
+    @GetMapping("/page")
+    public ResponseEntity<Page<TripResponse>> getTripsPage(
+            @RequestParam(required = false)
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+            LocalDate tripDate,
+            @RequestParam(required = false) String shift,
+            @RequestParam(required = false) String status,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size,
+            @RequestParam(defaultValue = "tripDate") String sortBy,
+            @RequestParam(defaultValue = "desc") String direction) {
+        return ResponseEntity.ok(
+                tripService.getTripsPage(tripDate, shift, status, page, size, sortBy, direction));
+    }
+
+    @GetMapping("/stats")
+    public ResponseEntity<TripStatsResponse> getTripStats() {
+        return ResponseEntity.ok(tripService.getTripStats());
+    }
+
+    @GetMapping("/availability")
+    public ResponseEntity<ScheduleAvailabilityResponse> getScheduleAvailability(
+            @RequestParam
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+            LocalDate tripDate,
+            @RequestParam String shift,
+            @RequestParam String direction) {
+        return ResponseEntity.ok(
+                tripService.getScheduleAvailability(tripDate, shift, direction));
+    }
+
+    @GetMapping("/outbox")
+    public ResponseEntity<Map<String, Object>> getOutboxAndAudit() {
+        return ResponseEntity.ok(tripService.getRecentOutboxAndAudit());
+    }
+
     @GetMapping("/my")
     public ResponseEntity<List<TripResponse>> getMyTrips(
             Authentication authentication) {
         return ResponseEntity.ok(
                 tripService.getMyTrips(authentication.getName()));
+    }
+
+    @GetMapping("/my/page")
+    public ResponseEntity<Page<TripResponse>> getMyTripsPage(
+            Authentication authentication,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size) {
+        return ResponseEntity.ok(
+                tripService.getMyTripsPage(authentication.getName(), page, size));
     }
 
     @GetMapping("/{id}")

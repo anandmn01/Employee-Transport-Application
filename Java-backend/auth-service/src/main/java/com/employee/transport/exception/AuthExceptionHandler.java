@@ -1,5 +1,6 @@
 package com.employee.transport.exception;
 
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -92,6 +93,21 @@ public class AuthExceptionHandler {
         return buildError(
                 HttpStatus.CONFLICT,
                 "Account data conflicts with an existing record.",
+                null);
+    }
+
+    @ExceptionHandler(DownstreamServiceUnavailableException.class)
+    public ResponseEntity<Map<String, Object>> handleDownstreamUnavailable(
+            DownstreamServiceUnavailableException exception) {
+        return buildError(HttpStatus.SERVICE_UNAVAILABLE, exception.getMessage(), null);
+    }
+
+    @ExceptionHandler(CallNotPermittedException.class)
+    public ResponseEntity<Map<String, Object>> handleCircuitBreakerOpen(
+            CallNotPermittedException exception) {
+        return buildError(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                "Employee service circuit breaker is OPEN. Please try again shortly.",
                 null);
     }
 

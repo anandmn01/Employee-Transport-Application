@@ -1,35 +1,31 @@
-const DEFAULT_BASE_URL = 'http://localhost:8081';
+const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
-export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || DEFAULT_BASE_URL
-).replace(/\/+$/, '');
+export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '');
 
-const TOKEN_KEY = 'etms_access_token';
+const XSRF_COOKIE_NAME = 'XSRF-TOKEN';
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 const NO_AUTO_LOGOUT_PATHS = new Set([
   '/api/auth/login',
   '/api/auth/bootstrap-admin',
   '/api/auth/change-password',
+  '/api/auth/logout',
 ]);
 
-export function getStoredToken() {
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
+export function readCookie(name) {
+  if (typeof document === 'undefined' || !document.cookie) {
     return null;
   }
-}
-
-export function setStoredToken(token) {
-  try {
-    if (token) {
-      localStorage.setItem(TOKEN_KEY, token);
-    } else {
-      localStorage.removeItem(TOKEN_KEY);
+  const cookies = document.cookie.split(';');
+  for (const raw of cookies) {
+    const idx = raw.indexOf('=');
+    if (idx < 0) continue;
+    const key = raw.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(raw.slice(idx + 1).trim());
     }
-  } catch {
-    // Ignore storage unavailability
   }
+  return null;
 }
 
 export class ApiError extends Error {
@@ -52,7 +48,6 @@ export async function apiRequest(path, options = {}) {
     method = 'GET',
     body,
     headers = {},
-    skipAuth = false,
     query,
   } = options;
 
@@ -70,6 +65,7 @@ export async function apiRequest(path, options = {}) {
     }
   }
 
+  const normalizedMethod = method.toUpperCase();
   const finalHeaders = {
     Accept: 'application/json',
     ...headers,
@@ -79,22 +75,26 @@ export async function apiRequest(path, options = {}) {
     finalHeaders['Content-Type'] = 'application/json';
   }
 
-  const token = !skipAuth ? getStoredToken() : null;
-  if (token && !finalHeaders.Authorization) {
-    finalHeaders.Authorization = `Bearer ${token}`;
+  if (STATE_CHANGING_METHODS.has(normalizedMethod)) {
+    const csrfToken = readCookie(XSRF_COOKIE_NAME);
+    if (csrfToken && !finalHeaders['X-XSRF-TOKEN']) {
+      finalHeaders['X-XSRF-TOKEN'] = csrfToken;
+    }
   }
 
   let response;
   try {
     response = await fetch(url, {
-      method,
+      method: normalizedMethod,
       headers: finalHeaders,
+      credentials: 'include',
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
+    const target = API_BASE_URL || 'same-origin /api proxy (API Gateway :8081)';
     throw new ApiError(
       0,
-      `Unable to reach API Gateway (${API_BASE_URL}). Verify backend services are running.`
+      `Unable to reach API Gateway (${target}). Verify backend services are running.`
     );
   }
 
@@ -113,12 +113,7 @@ export async function apiRequest(path, options = {}) {
   }
 
   if (!response.ok) {
-    if (
-      response.status === 401 &&
-      !skipAuth &&
-      !NO_AUTO_LOGOUT_PATHS.has(path)
-    ) {
-      setStoredToken(null);
+    if (response.status === 401 && !NO_AUTO_LOGOUT_PATHS.has(path)) {
       if (onUnauthorizedCallback) {
         onUnauthorizedCallback();
       }

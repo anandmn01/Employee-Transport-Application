@@ -54,7 +54,7 @@ public class SecurityConfig {
             )
             .authorizeHttpRequests(auth -> auth
                 .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/info").permitAll()
+                .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**", "/actuator/info", "/actuator/prometheus", "/actuator/metrics", "/actuator/metrics/**").permitAll()
 
                 .requestMatchers(HttpMethod.GET, "/api/vehicles/active", "/api/vehicles/by-ids").hasAnyRole("ADMIN", "SERVICE")
                 .requestMatchers(HttpMethod.GET, "/api/vehicles/page", "/api/vehicles").hasRole("ADMIN")

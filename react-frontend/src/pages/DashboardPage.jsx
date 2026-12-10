@@ -39,6 +39,14 @@ export default function DashboardPage() {
     activeVehicles: 0,
     activeAreas: 0,
     trips: [],
+    tripStats: {
+      totalTrips: 0,
+      planningCount: 0,
+      assignedCount: 0,
+      inProgressCount: 0,
+      completedCount: 0,
+      cancelledCount: 0,
+    },
   });
   const [myTrips, setMyTrips] = useState([]);
   const [pickupAreas, setPickupAreas] = useState([]);
@@ -49,19 +57,34 @@ export default function DashboardPage() {
     setError('');
     try {
       if (isAdmin) {
-        const [emps, drivers, vehicles, areas, trips] = await Promise.all([
-          employeeApi.getActive(),
-          driverApi.getActive(),
-          vehicleApi.getActive(),
-          pickupAreaApi.getActive(),
-          tripApi.getFiltered({}),
-        ]);
+        const [emps, drivers, vehicles, areas, tripStats, tripsPage] =
+          await Promise.all([
+            employeeApi.getActive(),
+            driverApi.getActive(),
+            vehicleApi.getActive(),
+            pickupAreaApi.getActive(),
+            tripApi.getStats(),
+            tripApi.getPage({
+              page: 0,
+              size: 8,
+              sortBy: 'tripDate',
+              direction: 'desc',
+            }),
+          ]);
         setAdminStats({
           activeEmployees: emps.length,
           activeDrivers: drivers.length,
           activeVehicles: vehicles.length,
           activeAreas: areas.length,
-          trips,
+          trips: Array.isArray(tripsPage?.content) ? tripsPage.content : [],
+          tripStats: tripStats || {
+            totalTrips: 0,
+            planningCount: 0,
+            assignedCount: 0,
+            inProgressCount: 0,
+            completedCount: 0,
+            cancelledCount: 0,
+          },
         });
       } else {
         const [trips, areas] = await Promise.all([
@@ -87,15 +110,14 @@ export default function DashboardPage() {
   }
 
   if (isAdmin) {
-    const planningCount = adminStats.trips.filter(
-      (t) => t.status === 'PLANNING'
-    ).length;
-    const activeTrips = adminStats.trips.filter(
-      (t) => t.status === 'ASSIGNED' || t.status === 'IN_PROGRESS'
-    );
-    const completedCount = adminStats.trips.filter(
-      (t) => t.status === 'COMPLETED'
-    ).length;
+    const {
+      totalTrips = 0,
+      planningCount = 0,
+      assignedCount = 0,
+      inProgressCount = 0,
+      completedCount = 0,
+    } = adminStats.tripStats || {};
+    const activeTripCount = assignedCount + inProgressCount;
 
     return (
       <>
@@ -168,9 +190,9 @@ export default function DashboardPage() {
           <div className="stat-card">
             <div>
               <div className="stat-label">Trips Pipeline</div>
-              <div className="stat-value">{adminStats.trips.length}</div>
+              <div className="stat-value">{totalTrips}</div>
               <div className="stat-note">
-                {planningCount} planning · {activeTrips.length} active ·{' '}
+                {planningCount} planning · {activeTripCount} active ·{' '}
                 {completedCount} completed
               </div>
             </div>

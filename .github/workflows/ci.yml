@@ -1,0 +1,208 @@
+name: FleetPulse CI Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-tests:
+    name: Backend Test (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: discovery-server
+            tests: ""
+          - service: api-gateway
+            tests: JwtServiceTest,GatewayRateLimitFilterTest,JwtAuthenticationAndCsrfFilterTest
+          - service: auth-service
+            tests: JwtServiceTest,AuthServiceTest,AuthEventConsumerTest
+          - service: employee-service
+            tests: EmployeeServiceTest,EmployeeOutboxRelaySchedulerTest
+          - service: driver-service
+            tests: DriverServiceTest,DriverControllerTest,RedisSerializationTest
+          - service: vehicle-service
+            tests: VehicleServiceTest,VehicleControllerTest
+          - service: trip-service
+            tests: TripServiceTest,ResilientDownstreamClientTest,TripEventConsumerAndOutboxTest,TripKafkaDeliveryEmbeddedTest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Compile or Run Unit & EmbeddedKafka Tests
+        working-directory: Java-backend/${{ matrix.service }}
+        run: |
+          chmod +x mvnw
+          if [ -z "${{ matrix.tests }}" ]; then
+            ./mvnw -B test-compile package -DskipTests
+          else
+            ./mvnw -B test -Dtest="${{ matrix.tests }}" package -DskipTests
+          fi
+
+  integration-and-migrations:
+    name: Postgres, Redis, Kafka & Flyway Migration Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg18-trixie
+        env:
+          POSTGRES_DB: employee_transport_db
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: ci_pg_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U user -d employee_transport_db"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      kafka:
+        image: apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+          KAFKA_NUM_PARTITIONS: 3
+          CLUSTER_ID: "4L6g3nShT-eMCtK--X56sw"
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Install PostgreSQL client & make scripts executable
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+          chmod +x Java-backend/trip-service/mvnw scripts/verify-migrations.sh
+      - name: Verify Flyway migrations (empty DB + existing pre-Flyway V1 baseline)
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: "5432"
+          PG_USER: user
+          PG_PASSWORD: ci_pg_password
+        run: ./scripts/verify-migrations.sh
+      - name: Run full PostgreSQL + Live Redis + Live Kafka Integration Test
+        working-directory: Java-backend/trip-service
+        env:
+          DB_URL: jdbc:postgresql://127.0.0.1:5432/employee_transport_db
+          DB_PASSWORD: ci_pg_password
+          REDIS_HOST: 127.0.0.1
+          KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
+          TEST_CACHE_TYPE: redis
+          KAFKA_LIVE_TEST: "true"
+        run: ./mvnw -B test -DargLine="-Duser.timezone=Asia/Kolkata" -Dgroups=integration -Dtest=TripPostgresIntegrationTest
+
+  frontend-test-and-build:
+    name: React Frontend Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: react-frontend/package-lock.json
+      - name: Install, Test & Build
+        working-directory: react-frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+          docker build -f Dockerfile .
+
+  docker-build-all-services:
+    name: Build Docker Image (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-test-and-build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: discovery-server
+            health: http://localhost:8761/eureka/apps
+          - service: api-gateway
+            health: http://localhost:8081/actuator/health
+          - service: auth-service
+            health: http://localhost:8083/actuator/health
+          - service: employee-service
+            health: http://localhost:8082/actuator/health
+          - service: driver-service
+            health: http://localhost:8084/actuator/health
+          - service: vehicle-service
+            health: http://localhost:8085/actuator/health
+          - service: trip-service
+            health: http://localhost:8086/actuator/health
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.service }} container
+        run: docker build -f Java-backend/Dockerfile --build-arg SERVICE_DIR=${{ matrix.service }} --build-arg HEALTH_URL=${{ matrix.health }} Java-backend
+
+  full-compose-e2e:
+    name: Full Docker Compose Health & API Gateway E2E Workflow
+    runs-on: ubuntu-latest
+    needs: [integration-and-migrations, docker-build-all-services]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate dev & production Docker Compose configurations
+        run: |
+          docker compose config -q
+          docker compose --profile app config -q
+          DB_PASSWORD=ci \
+          REDIS_PASSWORD=ci \
+          GRAFANA_ADMIN_USER=ci \
+          GRAFANA_ADMIN_PASSWORD=ci \
+          JWT_SECRET=dGVzdC1qd3Qtc2VjcmV0LWZvci1jaS12YWxpZGF0aW9uLW9ubHktMzItYnl0ZXM= \
+          INTERNAL_SERVICE_SECRET=ci \
+          ADMIN_BOOTSTRAP_SECRET=ci \
+          KAFKA_SASL_USERNAME=ci \
+          KAFKA_SASL_PASSWORD=ci \
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app config -q
+      - name: Start Full Compose Stack & Verify E2E Gateway Workflow
+        env:
+          DB_PASSWORD: ci_e2e_db_password
+          REDIS_PASSWORD: ci_e2e_redis_password
+          GRAFANA_ADMIN_USER: ci_admin
+          GRAFANA_ADMIN_PASSWORD: ci_e2e_grafana_password
+          JWT_SECRET: ZG9ja2VyLWUyZS10ZXN0LWp3dC1zZWNyZXQta2V5LTI1Ni1iaXQtb25seQ==
+          INTERNAL_SERVICE_SECRET: ci-e2e-internal-secret
+          ADMIN_BOOTSTRAP_SECRET: ci-e2e-bootstrap-secret
+          COOKIE_SECURE: "false"
+          REVOCATION_FAILURE_POLICY: FAIL_CLOSED
+        run: |
+          chmod +x scripts/e2e-gateway-smoke.sh
+          docker compose --profile app up -d --build
+          trap 'docker compose --profile app logs --tail=80; docker compose --profile app down -v' EXIT
+          ./scripts/e2e-gateway-smoke.sh

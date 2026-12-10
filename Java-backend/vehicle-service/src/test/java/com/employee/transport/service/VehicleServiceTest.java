@@ -1,6 +1,7 @@
 package com.employee.transport.service;
 
 import com.employee.transport.entity.Vehicle;
+import com.employee.transport.messaging.FleetEventPublisher;
 import com.employee.transport.repository.VehicleRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -25,6 +26,12 @@ class VehicleServiceTest {
     @Mock
     private VehicleRepository vehicleRepository;
 
+    @Mock
+    private VehicleReadCache vehicleReadCache;
+
+    @Mock
+    private FleetEventPublisher fleetEventPublisher;
+
     @InjectMocks
     private VehicleService vehicleService;
 
@@ -43,6 +50,8 @@ class VehicleServiceTest {
         assertEquals("KA01AB1234", result.getVehicleNumber());
         assertEquals(6, result.getCapacity());
         assertTrue(result.isActive());
+        verify(vehicleReadCache).evictAll();
+        verify(fleetEventPublisher).publishVehicleChanged(1L, "KA01AB1234", true);
     }
 
     @Test

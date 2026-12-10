@@ -3,6 +3,7 @@ package com.employee.transport.service;
 import com.employee.transport.dto.EmployeeResponse;
 import com.employee.transport.entity.Employee;
 import com.employee.transport.entity.PickupArea;
+import com.employee.transport.messaging.EmployeeOutboxPublisher;
 import com.employee.transport.repository.EmployeeRepository;
 import com.employee.transport.repository.PickupAreaRepository;
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,12 @@ class EmployeeServiceTest {
 
     @Mock
     private PickupAreaRepository pickupAreaRepository;
+
+    @Mock
+    private EmployeeReadCache employeeReadCache;
+
+    @Mock
+    private EmployeeOutboxPublisher outboxPublisher;
 
     @InjectMocks
     private EmployeeService employeeService;
@@ -58,6 +65,8 @@ class EmployeeServiceTest {
         assertEquals(10L, response.getPickupAreaId());
         assertEquals("AREA-1", response.getPickupAreaCode());
         assertEquals("Sector 24", response.getPickupAreaName());
+        verify(employeeReadCache).evictEmployeeCaches();
+        verify(outboxPublisher).enqueue(eq("EMPLOYEE"), eq("55"), eq("EmployeeCreated"), eq("EMP-101"), anyMap());
     }
 
     @Test

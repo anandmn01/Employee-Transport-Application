@@ -27,13 +27,19 @@ import java.util.List;
 public class SecurityConfig {
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
+    private final GatewayRateLimitFilter gatewayRateLimitFilter;
+    private final GatewayCsrfFilter gatewayCsrfFilter;
     private final List<String> allowedOriginPatterns;
 
     public SecurityConfig(
             JwtAuthenticationFilter jwtAuthenticationFilter,
+            GatewayRateLimitFilter gatewayRateLimitFilter,
+            GatewayCsrfFilter gatewayCsrfFilter,
             @Value("${app.cors.allowed-origin-patterns:http://localhost:*,http://127.0.0.1:*}")
             List<String> allowedOriginPatterns) {
         this.jwtAuthenticationFilter = jwtAuthenticationFilter;
+        this.gatewayRateLimitFilter = gatewayRateLimitFilter;
+        this.gatewayCsrfFilter = gatewayCsrfFilter;
         this.allowedOriginPatterns = allowedOriginPatterns;
     }
 
@@ -69,12 +75,25 @@ public class SecurityConfig {
                 .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
 
-                // Public health & auth entrypoints
-                .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/info").permitAll()
+                // Public health, telemetry & auth entrypoints
+                .requestMatchers(
+                    HttpMethod.GET,
+                    "/actuator/health",
+                    "/actuator/health/**",
+                    "/actuator/info",
+                    "/actuator/prometheus",
+                    "/actuator/metrics",
+                    "/actuator/metrics/**",
+                    "/actuator/circuitbreakers",
+                    "/actuator/circuitbreakers/**",
+                    "/actuator/ratelimiters",
+                    "/actuator/ratelimiters/**"
+                ).permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/auth/login", "/api/auth/bootstrap-admin").permitAll()
 
                 // Authenticated user self-service endpoints
-                .requestMatchers(HttpMethod.GET, "/api/auth/me", "/api/employees/me", "/api/trips/my").authenticated()
+                .requestMatchers(HttpMethod.GET, "/api/auth/me", "/api/employees/me", "/api/trips/my", "/api/trips/my/page").authenticated()
+                .requestMatchers(HttpMethod.POST, "/api/auth/logout").authenticated()
                 .requestMatchers(HttpMethod.PUT, "/api/auth/change-password").authenticated()
                 .requestMatchers(HttpMethod.GET, "/api/pickup-areas/active").authenticated()
 
@@ -91,7 +110,14 @@ public class SecurityConfig {
                 .requestMatchers("/api/vehicles/**").hasRole("ADMIN")
 
                 // Trip management
-                .requestMatchers(HttpMethod.GET, "/api/trips/group-preview").hasRole("ADMIN")
+                .requestMatchers(
+                    HttpMethod.GET,
+                    "/api/trips/group-preview",
+                    "/api/trips/page",
+                    "/api/trips/stats",
+                    "/api/trips/availability",
+                    "/api/trips/outbox"
+                ).hasRole("ADMIN")
                 .requestMatchers(HttpMethod.GET, "/api/trips", "/api/trips/date/**", "/api/trips/status/**", "/api/trips/*/employees").hasRole("ADMIN")
                 .requestMatchers(HttpMethod.GET, "/api/trips/*", "/api/trips/*/passengers").authenticated()
                 .requestMatchers(HttpMethod.POST, "/api/trips", "/api/trips/confirm-group", "/api/trips/*/employees/*").hasRole("ADMIN")
@@ -101,8 +127,16 @@ public class SecurityConfig {
                 .anyRequest().authenticated()
             )
             .addFilterBefore(
+                gatewayRateLimitFilter,
+                UsernamePasswordAuthenticationFilter.class
+            )
+            .addFilterBefore(
                 jwtAuthenticationFilter,
                 UsernamePasswordAuthenticationFilter.class
+            )
+            .addFilterAfter(
+                gatewayCsrfFilter,
+                JwtAuthenticationFilter.class
             );
 
         return http.build();
@@ -121,6 +155,24 @@ public class SecurityConfig {
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);
         return source;
+    }
+
+    @Bean
+    public FilterRegistrationBean<GatewayCsrfFilter> csrfFilterRegistration(
+            GatewayCsrfFilter filter) {
+        FilterRegistrationBean<GatewayCsrfFilter> registration =
+            new FilterRegistrationBean<>(filter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    @Bean
+    public FilterRegistrationBean<GatewayRateLimitFilter> rateLimitFilterRegistration(
+            GatewayRateLimitFilter filter) {
+        FilterRegistrationBean<GatewayRateLimitFilter> registration =
+            new FilterRegistrationBean<>(filter);
+        registration.setEnabled(false);
+        return registration;
     }
 
     // Prevent JWT filter from being registered twice as a servlet filter

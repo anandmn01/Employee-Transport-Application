@@ -2,5 +2,10 @@
 .dart_tool/
 build/
 *.log
+logs/
 *.backup
 *.zip
+.env
+.env.local
+.env.production
+.env.*.local

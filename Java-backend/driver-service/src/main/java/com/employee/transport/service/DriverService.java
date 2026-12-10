@@ -1,8 +1,10 @@
 package com.employee.transport.service;
 
 import com.employee.transport.entity.Driver;
+import com.employee.transport.messaging.FleetEventPublisher;
 import com.employee.transport.repository.DriverRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -18,6 +20,8 @@ import java.util.Optional;
 public class DriverService {
 
     private final DriverRepository driverRepository;
+    private final DriverReadCache driverReadCache;
+    private final FleetEventPublisher fleetEventPublisher;
 
     @Transactional(readOnly = true)
     public List<Driver> getAllDrivers() {
@@ -51,6 +55,7 @@ public class DriverService {
     }
 
     @Transactional(readOnly = true)
+    @Cacheable(cacheNames = "drivers:active", key = "'all'")
     public List<Driver> getActiveDrivers() {
         return driverRepository.findByActiveTrue();
     }
@@ -65,12 +70,15 @@ public class DriverService {
 
     @Transactional(readOnly = true)
     public Optional<Driver> getDriverById(Long id) {
-        return driverRepository.findById(id);
+        return Optional.ofNullable(driverReadCache.findByIdCached(id));
     }
 
     @Transactional
     public Driver saveDriver(Driver driver) {
-        return driverRepository.save(driver);
+        Driver saved = driverRepository.save(driver);
+        driverReadCache.evictAll();
+        fleetEventPublisher.publishDriverChanged(saved.getId(), saved.getDriverCode(), saved.isActive());
+        return saved;
     }
 
     @Transactional
@@ -84,7 +92,10 @@ public class DriverService {
         existingDriver.setPhone(updatedDriver.getPhone());
         existingDriver.setLicenseNumber(updatedDriver.getLicenseNumber());
 
-        return driverRepository.save(existingDriver);
+        Driver saved = driverRepository.save(existingDriver);
+        driverReadCache.evictAll();
+        fleetEventPublisher.publishDriverChanged(saved.getId(), saved.getDriverCode(), saved.isActive());
+        return saved;
     }
 
     @Transactional
@@ -102,6 +113,9 @@ public class DriverService {
                 .orElseThrow(() ->
                         new IllegalArgumentException("Driver not found with ID: " + id));
         driver.setActive(active);
-        return driverRepository.save(driver);
+        Driver saved = driverRepository.save(driver);
+        driverReadCache.evictAll();
+        fleetEventPublisher.publishDriverChanged(saved.getId(), saved.getDriverCode(), saved.isActive());
+        return saved;
     }
 }

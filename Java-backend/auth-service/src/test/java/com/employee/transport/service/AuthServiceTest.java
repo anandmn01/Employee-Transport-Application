@@ -33,6 +33,9 @@ class AuthServiceTest {
     @Mock
     private JwtService jwtService;
 
+    @Mock
+    private TokenRevocationService tokenRevocationService;
+
     @InjectMocks
     private AuthService authService;
 
@@ -89,5 +92,6 @@ class AuthServiceTest {
 
         assertEquals("new-hash", account.getPasswordHash());
         verify(userAccountRepository).save(account);
+        verify(tokenRevocationService).revokeTokensIssuedBeforeNow("EMP-10");
     }
 }

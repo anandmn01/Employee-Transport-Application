@@ -8,12 +8,19 @@ import com.employee.transport.entity.UserAccount;
 import com.employee.transport.repository.UserAccountRepository;
 import com.employee.transport.security.JwtService;
 
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 import lombok.RequiredArgsConstructor;
 
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Date;
 
 @Service
 @RequiredArgsConstructor
@@ -23,6 +30,7 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final EmployeeClient employeeClient;
     private final JwtService jwtService;
+    private final TokenRevocationService tokenRevocationService;
 
     @Transactional(readOnly = true)
     public LoginResponse login(LoginRequest request) {
@@ -62,6 +70,11 @@ public class AuthService {
 
     @Transactional(readOnly = true)
     public LoginResponse getCurrentUser(String employeeCode) {
+        return getCurrentUserVerified(employeeCode, null);
+    }
+
+    @Transactional(readOnly = true)
+    public LoginResponse getCurrentUserVerified(String employeeCode, Date tokenIssuedAt) {
         EmployeeDetails employee = employeeClient
                 .findByEmployeeCode(employeeCode)
                 .orElseThrow(() -> new IllegalArgumentException(
@@ -74,6 +87,14 @@ public class AuthService {
 
         if (!account.isActive() || !employee.active()) {
             throw new IllegalStateException("Account or employee is inactive.");
+        }
+
+        if (tokenIssuedAt != null && account.getTokenValidAfter() != null) {
+            Instant cutoffSec = account.getTokenValidAfter().truncatedTo(ChronoUnit.SECONDS);
+            if (tokenIssuedAt.toInstant().isBefore(cutoffSec)) {
+                throw new BadCredentialsException(
+                        "Session has been revoked. Please sign in again.");
+            }
         }
 
         return new LoginResponse(
@@ -138,7 +159,9 @@ public class AuthService {
                         "Account not found for employee: " + employeeCode));
 
         account.setPasswordHash(passwordEncoder.encode(newPassword));
+        account.setTokenValidAfter(Instant.now());
         userAccountRepository.save(account);
+        tokenRevocationService.revokeTokensIssuedBeforeNow(employeeCode);
     }
 
     @Transactional
@@ -166,6 +189,24 @@ public class AuthService {
         }
 
         account.setPasswordHash(passwordEncoder.encode(newPassword));
+        account.setTokenValidAfter(Instant.now());
         userAccountRepository.save(account);
+        tokenRevocationService.revokeTokensIssuedBeforeNow(employeeCode);
+    }
+
+    public void revokeToken(String token) {
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        try {
+            Claims claims = jwtService.parseAndValidateClaims(token);
+            Date expiration = claims.getExpiration();
+            Duration ttl = expiration != null
+                    ? Duration.between(Instant.now(), expiration.toInstant())
+                    : Duration.ofHours(1);
+            tokenRevocationService.revokeTokenId(claims.getId(), ttl);
+        } catch (JwtException | IllegalArgumentException ignored) {
+            // Token already expired or invalid
+        }
     }
 }

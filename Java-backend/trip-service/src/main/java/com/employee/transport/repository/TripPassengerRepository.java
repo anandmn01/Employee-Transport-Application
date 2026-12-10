@@ -2,6 +2,8 @@ package com.employee.transport.repository;
 
 import com.employee.transport.entity.Trip;
 import com.employee.transport.entity.TripPassenger;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -91,4 +93,24 @@ public interface TripPassengerRepository
         ORDER BY tp.trip.tripDate DESC, tp.trip.id DESC
     """)
     List<Trip> findActiveTripsByEmployeeId(@Param("employeeId") Long employeeId);
+
+    @Query(
+        value = """
+            SELECT tp.trip
+            FROM TripPassenger tp
+            WHERE tp.employeeId = :employeeId
+              AND (tp.isActive = true OR tp.trip.status = 'CANCELLED')
+            ORDER BY tp.trip.tripDate DESC, tp.trip.id DESC
+        """,
+        countQuery = """
+            SELECT COUNT(tp)
+            FROM TripPassenger tp
+            WHERE tp.employeeId = :employeeId
+              AND (tp.isActive = true OR tp.trip.status = 'CANCELLED')
+        """
+    )
+    Page<Trip> findActiveTripsPageByEmployeeId(
+            @Param("employeeId") Long employeeId,
+            Pageable pageable
+    );
 }

@@ -9,8 +9,8 @@ import {
 import {
   ApiError,
   apiRequest,
+  readCookie,
   registerUnauthorizedHandler,
-  setStoredToken,
 } from '../client';
 
 describe('formatters', () => {
@@ -33,19 +33,16 @@ describe('formatters', () => {
   });
 });
 
-describe('apiRequest', () => {
+describe('apiRequest cookie & CSRF transport', () => {
   beforeEach(() => {
-    const store = new Map();
-    vi.stubGlobal('localStorage', {
-      getItem: (k) => store.get(k) ?? null,
-      setItem: (k, v) => store.set(k, String(v)),
-      removeItem: (k) => store.delete(k),
+    vi.stubGlobal('document', {
+      cookie: 'XSRF-TOKEN=csrf-xyz-123; theme=light',
     });
     registerUnauthorizedHandler(null);
   });
 
-  it('attaches Bearer token and parses structured backend fieldErrors', async () => {
-    setStoredToken('jwt-abc');
+  it('sends credentials: include, attaches X-XSRF-TOKEN on mutations, and parses fieldErrors', async () => {
+    expect(readCookie('XSRF-TOKEN')).toBe('csrf-xyz-123');
     const onUnauthorized = vi.fn();
     registerUnauthorizedHandler(onUnauthorized);
 
@@ -72,12 +69,13 @@ describe('apiRequest', () => {
 
     expect(fetch).toHaveBeenCalledTimes(1);
     const [, init] = fetch.mock.calls[0];
-    expect(init.headers.Authorization).toBe('Bearer jwt-abc');
+    expect(init.credentials).toBe('include');
+    expect(init.headers['X-XSRF-TOKEN']).toBe('csrf-xyz-123');
+    expect(init.headers.Authorization).toBeUndefined();
     expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
-  it('clears token on protected 401 but keeps session on change-password 401', async () => {
-    setStoredToken('jwt-abc');
+  it('clears session on protected 401 but suppresses auto-logout on change-password 401', async () => {
     const onUnauthorized = vi.fn();
     registerUnauthorizedHandler(onUnauthorized);
 

@@ -60,18 +60,34 @@ public class SecurityConfig {
                 .requestMatchers(
                     HttpMethod.GET,
                     "/actuator/health",
-                    "/actuator/info"
+                    "/actuator/health/**",
+                    "/actuator/info",
+                    "/actuator/prometheus",
+                    "/actuator/metrics",
+                    "/actuator/metrics/**",
+                    "/actuator/circuitbreakers",
+                    "/actuator/circuitbreakers/**",
+                    "/actuator/retries",
+                    "/actuator/retries/**",
+                    "/actuator/bulkheads",
+                    "/actuator/bulkheads/**",
+                    "/actuator/ratelimiters",
+                    "/actuator/ratelimiters/**"
                 ).permitAll()
 
-                // Employee self-service trip endpoint
-                .requestMatchers(HttpMethod.GET, "/api/trips/my")
+                // Employee self-service trip endpoints
+                .requestMatchers(HttpMethod.GET, "/api/trips/my", "/api/trips/my/page")
                     .hasAnyRole("ADMIN", "EMPLOYEE")
 
-                // Admin-only group preview & trip listing endpoints
+                // Admin-only group preview, stats, availability & trip listing endpoints
                 .requestMatchers(
                     HttpMethod.GET,
                     "/api/trips/group-preview",
                     "/api/trips",
+                    "/api/trips/page",
+                    "/api/trips/stats",
+                    "/api/trips/availability",
+                    "/api/trips/outbox",
                     "/api/trips/date/**",
                     "/api/trips/status/**",
                     "/api/trips/*/employees"

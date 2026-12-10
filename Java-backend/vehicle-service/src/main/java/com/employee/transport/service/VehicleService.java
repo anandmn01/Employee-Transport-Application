@@ -1,8 +1,10 @@
 package com.employee.transport.service;
 
 import com.employee.transport.entity.Vehicle;
+import com.employee.transport.messaging.FleetEventPublisher;
 import com.employee.transport.repository.VehicleRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -18,6 +20,8 @@ import java.util.Optional;
 public class VehicleService {
 
     private final VehicleRepository vehicleRepository;
+    private final VehicleReadCache vehicleReadCache;
+    private final FleetEventPublisher fleetEventPublisher;
 
     @Transactional(readOnly = true)
     public List<Vehicle> getAllVehicles() {
@@ -51,6 +55,7 @@ public class VehicleService {
     }
 
     @Transactional(readOnly = true)
+    @Cacheable(cacheNames = "vehicles:active", key = "'all'")
     public List<Vehicle> getActiveVehicles() {
         return vehicleRepository.findByActiveTrue();
     }
@@ -65,12 +70,15 @@ public class VehicleService {
 
     @Transactional(readOnly = true)
     public Optional<Vehicle> getVehicleById(Long id) {
-        return vehicleRepository.findById(id);
+        return Optional.ofNullable(vehicleReadCache.findByIdCached(id));
     }
 
     @Transactional
     public Vehicle saveVehicle(Vehicle vehicle) {
-        return vehicleRepository.save(vehicle);
+        Vehicle saved = vehicleRepository.save(vehicle);
+        vehicleReadCache.evictAll();
+        fleetEventPublisher.publishVehicleChanged(saved.getId(), saved.getVehicleNumber(), saved.isActive());
+        return saved;
     }
 
     @Transactional
@@ -84,7 +92,10 @@ public class VehicleService {
         existingVehicle.setVehicleType(updatedVehicle.getVehicleType());
         existingVehicle.setCapacity(updatedVehicle.getCapacity());
 
-        return vehicleRepository.save(existingVehicle);
+        Vehicle saved = vehicleRepository.save(existingVehicle);
+        vehicleReadCache.evictAll();
+        fleetEventPublisher.publishVehicleChanged(saved.getId(), saved.getVehicleNumber(), saved.isActive());
+        return saved;
     }
 
     @Transactional
@@ -103,6 +114,9 @@ public class VehicleService {
                         new IllegalArgumentException(
                                 "Vehicle not found with ID: " + id));
         vehicle.setActive(active);
-        return vehicleRepository.save(vehicle);
+        Vehicle saved = vehicleRepository.save(vehicle);
+        vehicleReadCache.evictAll();
+        fleetEventPublisher.publishVehicleChanged(saved.getId(), saved.getVehicleNumber(), saved.isActive());
+        return saved;
     }
 }

@@ -6,6 +6,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 
 @Entity
@@ -35,4 +36,7 @@ public class UserAccount {
     @Column(name = "created_at", nullable = false)
     @Setter(AccessLevel.NONE)
     private LocalDateTime createdAt = LocalDateTime.now();
+
+    @Column(name = "token_valid_after")
+    private Instant tokenValidAfter;
 }

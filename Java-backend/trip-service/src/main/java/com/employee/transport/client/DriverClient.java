@@ -15,6 +15,9 @@ import java.util.List;
 )
 public interface DriverClient {
 
+    @GetMapping("/api/drivers/active")
+    List<DriverResponse> getActiveDrivers();
+
     @GetMapping("/api/drivers/{id}")
     DriverResponse getDriverById(@PathVariable("id") Long id);
 

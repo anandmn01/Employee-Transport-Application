@@ -7,39 +7,36 @@ import React, {
   useState,
 } from 'react';
 import { authApi, employeeApi } from '../api/endpoints';
-import {
-  getStoredToken,
-  registerUnauthorizedHandler,
-  setStoredToken,
-} from '../api/client';
+import { registerUnauthorizedHandler } from '../api/client';
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
-  const [token, setToken] = useState(() => getStoredToken());
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
-  const [initializing, setInitializing] = useState(Boolean(getStoredToken()));
+  const [initializing, setInitializing] = useState(true);
 
-  const logout = useCallback(() => {
-    setStoredToken(null);
-    setToken(null);
+  const clearSessionState = useCallback(() => {
     setUser(null);
     setProfile(null);
   }, []);
 
+  const logout = useCallback(async () => {
+    try {
+      await authApi.logout();
+    } catch {
+      // Clear local UI state even if backend session already expired
+    } finally {
+      clearSessionState();
+    }
+  }, [clearSessionState]);
+
   useEffect(() => {
-    registerUnauthorizedHandler(logout);
+    registerUnauthorizedHandler(clearSessionState);
     return () => registerUnauthorizedHandler(null);
-  }, [logout]);
+  }, [clearSessionState]);
 
   const hydrateSession = useCallback(async () => {
-    const activeToken = getStoredToken();
-    if (!activeToken) {
-      setInitializing(false);
-      return;
-    }
-
     setInitializing(true);
     try {
       const me = await authApi.getCurrentUser();
@@ -51,24 +48,18 @@ export function AuthProvider({ children }) {
         setProfile(null);
       }
     } catch {
-      logout();
+      clearSessionState();
     } finally {
       setInitializing(false);
     }
-  }, [logout]);
+  }, [clearSessionState]);
 
   useEffect(() => {
-    if (token && !user) {
-      hydrateSession();
-    } else if (!token) {
-      setInitializing(false);
-    }
-  }, [token, user, hydrateSession]);
+    hydrateSession();
+  }, [hydrateSession]);
 
   const login = useCallback(async (employeeCode, password) => {
     const response = await authApi.login({ employeeCode, password });
-    setStoredToken(response.accessToken);
-    setToken(response.accessToken);
     setUser({
       employeeCode: response.employeeCode,
       fullName: response.fullName,
@@ -91,17 +82,16 @@ export function AuthProvider({ children }) {
 
   const value = useMemo(
     () => ({
-      token,
       user,
       profile,
       initializing,
-      isAuthenticated: Boolean(token && user),
+      isAuthenticated: Boolean(user),
       isAdmin: user?.role === 'ADMIN',
       login,
       logout,
       refreshProfile,
     }),
-    [token, user, profile, initializing, login, logout, refreshProfile]
+    [user, profile, initializing, login, logout, refreshProfile]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

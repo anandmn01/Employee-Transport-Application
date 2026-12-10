@@ -49,7 +49,7 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                     .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                     .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                    .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/info").permitAll()
+                    .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**", "/actuator/info", "/actuator/prometheus", "/actuator/metrics", "/actuator/metrics/**", "/actuator/circuitbreakers", "/actuator/circuitbreakers/**", "/actuator/retries", "/actuator/retries/**", "/actuator/bulkheads", "/actuator/bulkheads/**").permitAll()
 
                     .requestMatchers(
                             HttpMethod.POST,
@@ -60,6 +60,11 @@ public class SecurityConfig {
                     .requestMatchers(
                             HttpMethod.GET,
                             "/api/auth/me"
+                    ).hasAnyRole("ADMIN", "EMPLOYEE")
+
+                    .requestMatchers(
+                            HttpMethod.POST,
+                            "/api/auth/logout"
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
 
                     .requestMatchers(
