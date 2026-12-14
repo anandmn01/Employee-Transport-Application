@@ -8,6 +8,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @RestController
@@ -27,5 +28,13 @@ public class InternalRevocationController {
                 employeeCode, jti, issuedAtEpochSec);
 
         return ResponseEntity.ok(Map.of("revoked", revoked));
+    }
+
+    @GetMapping("/revocation-sentinel")
+    public ResponseEntity<Map<String, Object>> getSentinelState() {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("redisTrustworthy", tokenRevocationService.isRedisSecurityStateTrustworthy());
+        body.put("sentinelToken", tokenRevocationService.getActiveSentinelToken());
+        return ResponseEntity.ok(body);
     }
 }

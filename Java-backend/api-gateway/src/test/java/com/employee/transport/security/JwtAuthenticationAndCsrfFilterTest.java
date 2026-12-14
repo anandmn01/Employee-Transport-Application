@@ -273,6 +273,56 @@ class JwtAuthenticationAndCsrfFilterTest {
         verify(durableLookup).isRevoked(eq("EMP-4001"), eq("jti-stale-4001"), anyLong());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void doesNotTrustOldStaticOneSentinelWhenAuthServiceCannotClearOrOverwriteItWhileGatewayReadsRedis() throws Exception {
+        ObjectProvider<StringRedisTemplate> provider = mock(ObjectProvider.class);
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(provider.getIfAvailable()).thenReturn(redis);
+        when(redis.opsForValue()).thenReturn(valueOps);
+
+        // 1 & 3. Redis still serves old warmed sentinel "1" to Gateway (Auth Service could not delete, overwrite, or expire it)
+        // and does not contain the revoked JTI because reconciliation failed.
+        when(valueOps.get("auth:revocation:warmed")).thenReturn("1");
+        when(valueOps.get("auth:revoked-jti:jti-revoked-5001")).thenReturn(null);
+        when(valueOps.get("auth:revoked-jti:jti-valid-5002")).thenReturn(null);
+
+        DurableRevocationLookup durableLookup = mock(DurableRevocationLookup.class);
+        // 2. Auth Service reports Redis untrusted / no active sync epoch token
+        when(durableLookup.fetchSentinelStatus())
+                .thenReturn(DurableRevocationLookup.RevocationSentinelStatus.untrusted());
+        // PostgreSQL durable fallback still knows EMP-5001's token was revoked
+        when(durableLookup.isRevoked(eq("EMP-5001"), eq("jti-revoked-5001"), anyLong())).thenReturn(true);
+
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(
+                jwtService, provider, durableLookup, RevocationFailurePolicy.FAIL_CLOSED);
+
+        // 4 & 5. Gateway receives revoked token, refuses to trust stale "1" sentinel, consults PostgreSQL, and rejects it
+        String revokedToken = buildToken("EMP-5001", "EMPLOYEE", "jti-revoked-5001", Date.from(Instant.now().minusSeconds(60)));
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/trips/my");
+        req.addHeader("Authorization", "Bearer " + revokedToken);
+        filter.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+        verify(durableLookup).fetchSentinelStatus();
+        verify(durableLookup).isRevoked(eq("EMP-5001"), eq("jti-revoked-5001"), anyLong());
+
+        // Once scheduled reconciliation on Auth Service writes a new epoch and confirms it, warmed fast-path resumes safely
+        when(valueOps.get("auth:revocation:warmed")).thenReturn("sync-epoch-5002");
+        when(durableLookup.fetchSentinelStatus())
+                .thenReturn(new DurableRevocationLookup.RevocationSentinelStatus(true, "sync-epoch-5002"));
+
+        String validToken = buildToken("EMP-5002", "EMPLOYEE", "jti-valid-5002", Date.from(Instant.now()));
+        MockHttpServletRequest recoveredReq = new MockHttpServletRequest("GET", "/api/trips/my");
+        recoveredReq.addHeader("Authorization", "Bearer " + validToken);
+        filter.doFilter(recoveredReq, new MockHttpServletResponse(), new MockFilterChain());
+
+        assertNotNull(SecurityContextHolder.getContext().getAuthentication());
+        assertEquals("EMP-5002", SecurityContextHolder.getContext().getAuthentication().getName());
+        verify(durableLookup, never()).isRevoked(eq("EMP-5002"), anyString(), any());
+    }
+
     private String buildToken(String sub, String role, String jti, Date issuedAt) {
         return Jwts.builder()
                 .id(jti)

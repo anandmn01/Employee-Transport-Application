@@ -21,9 +21,15 @@ public class RevocationReadinessHealthIndicator implements HealthIndicator {
 
     @Override
     public Health health() {
+        if (tokenRevocationService.isPostgresStoreFailed()) {
+            return Health.down()
+                    .withDetail("postgresRevocationStore", "unavailable")
+                    .build();
+        }
         if (revocationRedisClient.getTemplate() == null) {
             return Health.up()
                     .withDetail("redisRevocationCache", "not-configured")
+                    .withDetail("postgresRevocationStore", "verified")
                     .build();
         }
         if (tokenRevocationService.isRedisSecurityStateTrustworthy()) {

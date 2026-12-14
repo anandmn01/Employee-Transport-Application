@@ -312,7 +312,12 @@ class AuthServiceTest {
         order.verify(jdbc).query(contains("FROM public.user_accounts ua"), any(RowMapper.class));
         order.verify(valueOps).set(eq("auth:revoked-jti:jti-sync-1"), eq("1"), any(Duration.class));
         order.verify(valueOps).set(eq("auth:revoked-before:EMP-SYNC"), anyString(), any(Duration.class));
-        order.verify(valueOps).set(eq(TokenRevocationService.WARMED_SENTINEL_KEY), eq("1"), any(Duration.class));
+        assertNotNull(restartedService.getActiveSentinelToken());
+        assertTrue(restartedService.getActiveSentinelToken().startsWith("sync-"));
+        order.verify(valueOps).set(
+                eq(TokenRevocationService.WARMED_SENTINEL_KEY),
+                eq(restartedService.getActiveSentinelToken()),
+                any(Duration.class));
 
         // If Redis sync fails midway during warmup, sentinel must remain absent and never be set to "1"
         StringRedisTemplate flakyRedis = mock(StringRedisTemplate.class);
@@ -444,9 +449,107 @@ class AuthServiceTest {
 
         assertTrue(service.isRedisSecurityStateTrustworthy());
         assertFalse(service.isSentinelInvalidationPending());
-        assertEquals("1", sharedRedisStore.get(TokenRevocationService.WARMED_SENTINEL_KEY));
+        assertNotNull(service.getActiveSentinelToken());
+        assertTrue(service.getActiveSentinelToken().startsWith("sync-"));
+        assertEquals(service.getActiveSentinelToken(), sharedRedisStore.get(TokenRevocationService.WARMED_SENTINEL_KEY));
         assertEquals(Status.UP, readinessIndicator.health().getStatus());
         verify(eventPublisher, atLeast(2)).publishEvent(eventCaptor.capture());
         assertEquals(ReadinessState.ACCEPTING_TRAFFIC, eventCaptor.getValue().getState());
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void scheduledReconciliationRestoresReadinessWithBackoffWhenRedisRecovers() throws Exception {
+        StringRedisTemplate brokenRedis = mock(StringRedisTemplate.class, withSettings().lenient());
+        ValueOperations<String, String> brokenOps = mock(ValueOperations.class, withSettings().lenient());
+        when(brokenRedis.opsForValue()).thenReturn(brokenOps);
+        when(brokenRedis.delete(TokenRevocationService.WARMED_SENTINEL_KEY))
+                .thenThrow(new RuntimeException("DEL failed"));
+        doThrow(new RuntimeException("SET failed"))
+                .when(brokenOps).set(eq(TokenRevocationService.WARMED_SENTINEL_KEY), anyString(), any(Duration.class));
+        when(brokenRedis.expire(eq(TokenRevocationService.WARMED_SENTINEL_KEY), any(Duration.class)))
+                .thenThrow(new RuntimeException("EXPIRE failed"));
+
+        StringRedisTemplate healthyRedis = mock(StringRedisTemplate.class, withSettings().lenient());
+        ValueOperations<String, String> healthyOps = mock(ValueOperations.class, withSettings().lenient());
+        when(healthyRedis.opsForValue()).thenReturn(healthyOps);
+
+        ObjectProvider<StringRedisTemplate> redisProvider = mock(ObjectProvider.class);
+        when(redisProvider.getIfAvailable()).thenReturn(brokenRedis);
+        RevocationRedisClient redisClient = new RevocationRedisClient(redisProvider);
+
+        JdbcTemplate jdbc = mock(JdbcTemplate.class, withSettings().lenient());
+        ObjectProvider<JdbcTemplate> jdbcProvider = mock(ObjectProvider.class);
+        when(jdbcProvider.getIfAvailable()).thenReturn(jdbc);
+        when(jdbc.query(anyString(), any(RowMapper.class))).thenReturn(List.of());
+
+        ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
+        ObjectProvider<ApplicationEventPublisher> publisherProvider = mock(ObjectProvider.class);
+        when(publisherProvider.getIfAvailable()).thenReturn(eventPublisher);
+
+        TokenRevocationService service = new TokenRevocationService(redisClient, jdbcProvider, publisherProvider, 100L);
+        RevocationReadinessHealthIndicator readinessIndicator = new RevocationReadinessHealthIndicator(service, redisClient);
+
+        // Startup fails while Redis is broken -> readiness DOWN / REFUSING_TRAFFIC
+        service.warmRedisFromDatabase();
+        assertFalse(service.isRedisSecurityStateTrustworthy());
+        assertEquals(Status.DOWN, readinessIndicator.health().getStatus());
+
+        // Scheduled tick 1 runs and applies backoff (>= 100ms); immediate tick 2 within backoff window is skipped
+        service.reconcileRedisIfNeeded();
+        service.reconcileRedisIfNeeded();
+        verify(jdbc, times(4)).query(anyString(), any(RowMapper.class)); // 2 calls on startup + 2 calls on tick 1 only
+
+        // Once backoff window elapses and Redis recovers, scheduled reconciliation restores UP / ACCEPTING_TRAFFIC
+        Thread.sleep(130L);
+        when(redisProvider.getIfAvailable()).thenReturn(healthyRedis);
+        service.reconcileRedisIfNeeded();
+
+        assertTrue(service.isRedisSecurityStateTrustworthy());
+        assertFalse(service.isSentinelInvalidationPending());
+        assertNotNull(service.getActiveSentinelToken());
+        assertTrue(service.getActiveSentinelToken().startsWith("sync-"));
+        assertEquals(Status.UP, readinessIndicator.health().getStatus());
+
+        ArgumentCaptor<AvailabilityChangeEvent> eventCaptor = ArgumentCaptor.forClass(AvailabilityChangeEvent.class);
+        verify(eventPublisher, atLeast(2)).publishEvent(eventCaptor.capture());
+        assertEquals(ReadinessState.ACCEPTING_TRAFFIC, eventCaptor.getValue().getState());
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void optionalRedisMarksServiceReadyAfterPostgresVerificationWhenRedisNotConfigured() {
+        ObjectProvider<StringRedisTemplate> redisProvider = mock(ObjectProvider.class);
+        // Simulate CACHE_TYPE=none disabling Redis fallback without querying Redis provider
+        RevocationRedisClient disabledRedisClient = new RevocationRedisClient(
+                redisProvider, "", 6379, "", "none");
+        assertNull(disabledRedisClient.getTemplate());
+
+        JdbcTemplate jdbc = mock(JdbcTemplate.class, withSettings().lenient());
+        ObjectProvider<JdbcTemplate> jdbcProvider = mock(ObjectProvider.class);
+        when(jdbcProvider.getIfAvailable()).thenReturn(jdbc);
+        when(jdbc.query(anyString(), any(RowMapper.class))).thenReturn(List.of());
+
+        ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
+        ObjectProvider<ApplicationEventPublisher> publisherProvider = mock(ObjectProvider.class);
+        when(publisherProvider.getIfAvailable()).thenReturn(eventPublisher);
+
+        TokenRevocationService service = new TokenRevocationService(disabledRedisClient, jdbcProvider, publisherProvider);
+        RevocationReadinessHealthIndicator readinessIndicator = new RevocationReadinessHealthIndicator(service, disabledRedisClient);
+
+        service.warmRedisFromDatabase();
+
+        assertFalse(service.isRedisSecurityStateTrustworthy());
+        assertFalse(service.isPostgresStoreFailed());
+        assertEquals(Status.UP, readinessIndicator.health().getStatus());
+
+        ArgumentCaptor<AvailabilityChangeEvent> eventCaptor = ArgumentCaptor.forClass(AvailabilityChangeEvent.class);
+        verify(eventPublisher, times(1)).publishEvent(eventCaptor.capture());
+        assertEquals(ReadinessState.ACCEPTING_TRAFFIC, eventCaptor.getValue().getState());
+
+        // Scheduled tick is a clean no-op when Redis is not configured
+        service.reconcileRedisIfNeeded();
+        verify(jdbc, times(2)).query(anyString(), any(RowMapper.class));
+        verifyNoInteractions(redisProvider);
     }
 }

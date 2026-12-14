@@ -29,14 +29,17 @@ public class RevocationRedisClient implements DisposableBean {
     private final ObjectProvider<StringRedisTemplate> fallbackProvider;
     private final LettuceConnectionFactory dedicatedFactory;
     private final StringRedisTemplate dedicatedTemplate;
+    private final boolean fallbackEnabled;
 
     @Autowired
     public RevocationRedisClient(
             ObjectProvider<StringRedisTemplate> fallbackProvider,
             @Value("${app.security.revocation.redis.host:}") String host,
             @Value("${app.security.revocation.redis.port:6379}") int port,
-            @Value("${app.security.revocation.redis.password:}") String password) {
+            @Value("${app.security.revocation.redis.password:}") String password,
+            @Value("${spring.cache.type:redis}") String cacheType) {
         this.fallbackProvider = fallbackProvider;
+        this.fallbackEnabled = cacheType == null || !"none".equalsIgnoreCase(cacheType.trim());
         if (host != null && !host.isBlank()) {
             RedisStandaloneConfiguration config = new RedisStandaloneConfiguration(host.trim(), port);
             if (password != null && !password.isBlank()) {
@@ -63,11 +66,15 @@ public class RevocationRedisClient implements DisposableBean {
         this.fallbackProvider = fallbackProvider;
         this.dedicatedFactory = null;
         this.dedicatedTemplate = null;
+        this.fallbackEnabled = true;
     }
 
     public StringRedisTemplate getTemplate() {
         if (dedicatedTemplate != null) {
             return dedicatedTemplate;
+        }
+        if (!fallbackEnabled) {
+            return null;
         }
         return fallbackProvider != null ? fallbackProvider.getIfAvailable() : null;
     }

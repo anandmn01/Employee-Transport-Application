@@ -39,18 +39,23 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     static final String REVOKED_BEFORE_PREFIX = "auth:revoked-before:";
     static final String REVOKED_JTI_PREFIX = "auth:revoked-jti:";
     static final String WARMED_SENTINEL_KEY = "auth:revocation:warmed";
+    static final String SENTINEL_INVALIDATED_VALUE = "INVALIDATED";
 
     private static final Logger log = LoggerFactory.getLogger(JwtAuthenticationFilter.class);
     private static final int MAX_LOCAL_CACHE_ENTRIES = 10_000;
+    private static final long DEFAULT_SENTINEL_CACHE_TTL_MS = 5_000L;
+    private static final long UNTRUSTED_SENTINEL_CACHE_TTL_MS = 2_000L;
 
     private final JwtService jwtService;
     private final RevocationRedisClient revocationRedisClient;
     private final DurableRevocationLookup durableRevocationLookup;
     private final RevocationFailurePolicy failurePolicy;
+    private final long sentinelCacheTtlMs;
 
     // L1 fallback cache retaining recently observed revocations during brief outages
     private final Map<String, Long> localUserCutoffCache = new ConcurrentHashMap<>();
     private final Map<String, Long> localJtiRevokedCache = new ConcurrentHashMap<>();
+    private volatile CachedSentinelStatus cachedSentinelStatus;
 
     @Autowired
     public JwtAuthenticationFilter(
@@ -58,18 +63,29 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             RevocationRedisClient revocationRedisClient,
             DurableRevocationLookup durableRevocationLookup,
             @Value("${app.security.revocation.failure-policy:FAIL_OPEN}")
-            RevocationFailurePolicy failurePolicy) {
+            RevocationFailurePolicy failurePolicy,
+            @Value("${app.security.revocation.sentinel-cache-ms:5000}")
+            long sentinelCacheTtlMs) {
         this.jwtService = jwtService;
         this.revocationRedisClient = revocationRedisClient;
         this.durableRevocationLookup = durableRevocationLookup;
         this.failurePolicy = failurePolicy != null ? failurePolicy : RevocationFailurePolicy.FAIL_OPEN;
+        this.sentinelCacheTtlMs = Math.max(0L, sentinelCacheTtlMs);
+    }
+
+    JwtAuthenticationFilter(
+            JwtService jwtService,
+            RevocationRedisClient revocationRedisClient,
+            DurableRevocationLookup durableRevocationLookup,
+            RevocationFailurePolicy failurePolicy) {
+        this(jwtService, revocationRedisClient, durableRevocationLookup, failurePolicy, DEFAULT_SENTINEL_CACHE_TTL_MS);
     }
 
     JwtAuthenticationFilter(
             JwtService jwtService,
             ObjectProvider<StringRedisTemplate> redisTemplateProvider,
             RevocationFailurePolicy failurePolicy) {
-        this(jwtService, new RevocationRedisClient(redisTemplateProvider), null, failurePolicy);
+        this(jwtService, new RevocationRedisClient(redisTemplateProvider), null, failurePolicy, DEFAULT_SENTINEL_CACHE_TTL_MS);
     }
 
     JwtAuthenticationFilter(
@@ -77,7 +93,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             ObjectProvider<StringRedisTemplate> redisTemplateProvider,
             DurableRevocationLookup durableRevocationLookup,
             RevocationFailurePolicy failurePolicy) {
-        this(jwtService, new RevocationRedisClient(redisTemplateProvider), durableRevocationLookup, failurePolicy);
+        this(jwtService, new RevocationRedisClient(redisTemplateProvider), durableRevocationLookup,
+                failurePolicy, DEFAULT_SENTINEL_CACHE_TTL_MS);
     }
 
     @Override
@@ -198,16 +215,40 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
             if (durableRevocationLookup != null) {
                 String warmed = redis.opsForValue().get(WARMED_SENTINEL_KEY);
-                if (!"1".equals(warmed)) {
-                    // Cold or restarted empty Redis: confirm durably via PostgreSQL-backed auth-service
+                if (!isSentinelConfirmedByAuthService(warmed)) {
+                    // Cold, restarted, overwritten, or stale sentinel: confirm durably via PostgreSQL-backed auth-service
                     return verifyDurableFallback(employeeCode, jti, issuedAt, expiration,
-                            "Redis revocation cache is cold/unwarmed");
+                            "Redis revocation sentinel is cold, invalidated, or stale");
                 }
             }
             return RevocationDecision.ALLOWED;
         } catch (Exception ex) {
             return verifyDurableFallback(employeeCode, jti, issuedAt, expiration, ex.getMessage());
         }
+    }
+
+    private boolean isSentinelConfirmedByAuthService(String warmed) {
+        if (warmed == null || warmed.isBlank() || SENTINEL_INVALIDATED_VALUE.equals(warmed)) {
+            return false;
+        }
+        long nowMs = System.currentTimeMillis();
+        CachedSentinelStatus cached = this.cachedSentinelStatus;
+        if (cached != null) {
+            long effectiveTtl = cached.status().redisTrustworthy()
+                    ? sentinelCacheTtlMs
+                    : Math.min(sentinelCacheTtlMs, UNTRUSTED_SENTINEL_CACHE_TTL_MS);
+            boolean fresh = (nowMs - cached.fetchedAtMs()) < effectiveTtl;
+            boolean newEpochAppeared = warmed.startsWith("sync-") && !warmed.equals(cached.status().sentinelToken());
+            if (fresh && !newEpochAppeared) {
+                return cached.status().matches(warmed);
+            }
+        }
+        DurableRevocationLookup.RevocationSentinelStatus live = durableRevocationLookup.fetchSentinelStatus();
+        if (live == null) {
+            live = DurableRevocationLookup.RevocationSentinelStatus.untrusted();
+        }
+        this.cachedSentinelStatus = new CachedSentinelStatus(live, nowMs);
+        return live.matches(warmed);
     }
 
     private RevocationDecision verifyDurableFallback(
@@ -297,6 +338,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     }
 
     private record ExtractedToken(String token, boolean viaCookie) {}
+
+    private record CachedSentinelStatus(
+            DurableRevocationLookup.RevocationSentinelStatus status,
+            long fetchedAtMs) {}
 
     private enum RevocationDecision {
         ALLOWED,

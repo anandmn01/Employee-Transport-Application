@@ -59,4 +59,27 @@ public class AuthServiceRevocationLookup implements DurableRevocationLookup {
         }
         return revoked;
     }
+
+    @Override
+    public RevocationSentinelStatus fetchSentinelStatus() {
+        if (authServiceUrl.isBlank() || internalSecret.isBlank()) {
+            throw new IllegalStateException(
+                    "Durable auth-service sentinel lookup is not configured (AUTH_SERVICE_URL / INTERNAL_SERVICE_SECRET)");
+        }
+        String uri = UriComponentsBuilder.fromUriString(authServiceUrl)
+                .path("/internal/auth/revocation-sentinel")
+                .toUriString();
+
+        Map<String, Object> body = restClient.get()
+                .uri(uri)
+                .header("X-Internal-Service-Token", internalSecret)
+                .retrieve()
+                .body(MAP_TYPE);
+
+        if (body == null || !(body.get("redisTrustworthy") instanceof Boolean trustworthy)) {
+            throw new IllegalStateException("Malformed durable sentinel status response from auth-service");
+        }
+        String token = body.get("sentinelToken") instanceof String s ? s : null;
+        return new RevocationSentinelStatus(trustworthy, token);
+    }
 }

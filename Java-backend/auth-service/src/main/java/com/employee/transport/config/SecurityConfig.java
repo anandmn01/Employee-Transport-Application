@@ -53,7 +53,7 @@ public class SecurityConfig {
 
                     .requestMatchers(
                             HttpMethod.GET,
-                            "/internal/auth/revocation-status"
+                            "/internal/auth/**"
                     ).hasRole("SERVICE")
 
                     .requestMatchers(
@@ -68,11 +68,6 @@ public class SecurityConfig {
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
 
                     .requestMatchers(
-                            HttpMethod.GET,
-                            "/internal/auth/revocation-status"
-                    ).hasRole("SERVICE")
-
-                    .requestMatchers(
                             HttpMethod.POST,
                             "/api/auth/logout"
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
@@ -81,11 +76,6 @@ public class SecurityConfig {
                             HttpMethod.PUT,
                             "/api/auth/change-password"
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
-
-                    .requestMatchers(
-                            HttpMethod.GET,
-                            "/internal/auth/revocation-status"
-                    ).hasRole("SERVICE")
 
                     .requestMatchers(
                             HttpMethod.POST,

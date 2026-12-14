@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.availability.AvailabilityChangeEvent;
 import org.springframework.boot.availability.ReadinessState;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -12,13 +13,18 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Records and queries token revocation markers across BOTH:
@@ -38,45 +44,62 @@ public class TokenRevocationService {
 
     private static final Logger log = LoggerFactory.getLogger(TokenRevocationService.class);
     private static final Duration RETENTION = Duration.ofHours(25);
+    private static final long MAX_RECONCILE_BACKOFF_MS = 60_000L;
 
     private final RevocationRedisClient revocationRedisClient;
     private final ObjectProvider<JdbcTemplate> jdbcTemplateProvider;
     private final ObjectProvider<ApplicationEventPublisher> eventPublisherProvider;
+    private final long reconcileBaseDelayMs;
     private final AtomicBoolean sentinelInvalidationPending = new AtomicBoolean(false);
     private final AtomicBoolean redisSecurityStateTrustworthy = new AtomicBoolean(false);
+    private final AtomicReference<String> activeSentinelToken = new AtomicReference<>();
+    private final AtomicBoolean reconciliationInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean postgresStoreFailed = new AtomicBoolean(false);
+    private final AtomicInteger consecutiveReconcileFailures = new AtomicInteger(0);
+    private final AtomicLong nextReconcileAllowedAtMs = new AtomicLong(0L);
 
     @Autowired
     public TokenRevocationService(
             RevocationRedisClient revocationRedisClient,
             ObjectProvider<JdbcTemplate> jdbcTemplateProvider,
-            ObjectProvider<ApplicationEventPublisher> eventPublisherProvider) {
+            ObjectProvider<ApplicationEventPublisher> eventPublisherProvider,
+            @Value("${app.security.revocation.reconcile-base-delay-ms:5000}") long reconcileBaseDelayMs) {
         this.revocationRedisClient = revocationRedisClient;
         this.jdbcTemplateProvider = jdbcTemplateProvider;
         this.eventPublisherProvider = eventPublisherProvider;
+        this.reconcileBaseDelayMs = Math.max(100L, reconcileBaseDelayMs);
+    }
+
+    public TokenRevocationService(
+            RevocationRedisClient revocationRedisClient,
+            ObjectProvider<JdbcTemplate> jdbcTemplateProvider,
+            ObjectProvider<ApplicationEventPublisher> eventPublisherProvider) {
+        this(revocationRedisClient, jdbcTemplateProvider, eventPublisherProvider, 5000L);
     }
 
     public TokenRevocationService(
             RevocationRedisClient revocationRedisClient,
             ObjectProvider<JdbcTemplate> jdbcTemplateProvider) {
-        this(revocationRedisClient, jdbcTemplateProvider, null);
+        this(revocationRedisClient, jdbcTemplateProvider, null, 5000L);
     }
 
     @EventListener(ApplicationReadyEvent.class)
     public void warmRedisFromDatabase() {
-        markRedisUntrustworthy();
+        activeSentinelToken.set(null);
+        redisSecurityStateTrustworthy.set(false);
         StringRedisTemplate redis = revocationRedisClient.getTemplate();
         boolean sentinelDeleted = false;
         if (redis != null) {
             sentinelDeleted = tryDeleteSentinel(redis);
             if (!sentinelDeleted) {
-                // DEL failed while Redis may still serve stale "1" to Gateway: immediately attempt
+                // DEL failed while Redis may still serve stale sentinel to Gateway: immediately attempt
                 // overwrite / expiry fallback so Gateway refuses the warmed-cache fast path.
                 boolean fallbackInvalidated = tryFallbackSentinelInvalidation(redis);
                 sentinelInvalidationPending.set(!fallbackInvalidated);
             }
         }
 
-        JdbcTemplate jdbc = requireJdbcTemplate();
+        JdbcTemplate jdbc = requireJdbcTemplateOrRefuseTraffic();
 
         final List<Object[]> revokedJtis;
         final List<Object[]> cutoffs;
@@ -92,15 +115,27 @@ public class TokenRevocationService {
                     WHERE ua.token_valid_after IS NOT NULL
                     """,
                     (rs, rowNum) -> new Object[]{rs.getString("employee_code"), rs.getTimestamp("token_valid_after")});
+            postgresStoreFailed.set(false);
         } catch (Exception ex) {
+            postgresStoreFailed.set(true);
+            markRedisUntrustworthy();
             throw new DurableRevocationException(
                     "Unable to query PostgreSQL durable revocation store during Redis reconciliation", ex);
         }
 
         if (redis == null) {
+            // Redis is optional for local development: PostgreSQL store is verified ready.
+            activeSentinelToken.set(null);
+            redisSecurityStateTrustworthy.set(false);
+            sentinelInvalidationPending.set(false);
+            consecutiveReconcileFailures.set(0);
+            nextReconcileAllowedAtMs.set(0L);
+            publishReadiness(ReadinessState.ACCEPTING_TRAFFIC);
+            log.info("Redis revocation cache not configured; verified PostgreSQL durable store and marking service ready");
             return;
         }
         if (!sentinelDeleted) {
+            markRedisUntrustworthy();
             log.error("Startup sentinel deletion failed for {}; keeping Redis security state untrusted and Auth Service readiness unhealthy",
                     WARMED_SENTINEL_KEY);
             return;
@@ -132,10 +167,11 @@ public class TokenRevocationService {
                         RETENTION);
             }
 
-            // Only publish WARMED_SENTINEL_KEY after DB queries and full Redis synchronization succeed.
-            redis.opsForValue().set(WARMED_SENTINEL_KEY, "1", RETENTION);
+            // Generate a fresh sync epoch token so Gateway never trusts stale sentinels left before a restart.
+            String nextEpoch = "sync-" + UUID.randomUUID();
+            redis.opsForValue().set(WARMED_SENTINEL_KEY, nextEpoch, RETENTION);
             sentinelInvalidationPending.set(false);
-            markRedisTrustworthy();
+            markRedisTrustworthy(nextEpoch);
             log.info("Warmed security revocation Redis cache from PostgreSQL durable store (jtis={}, cutoffs={})",
                     revokedJtis.size(), cutoffs.size());
         } catch (Exception ex) {
@@ -145,12 +181,50 @@ public class TokenRevocationService {
         }
     }
 
+    @Scheduled(fixedDelayString = "${app.security.revocation.reconcile-poll-ms:5000}")
+    public void reconcileRedisIfNeeded() {
+        StringRedisTemplate redis = revocationRedisClient.getTemplate();
+        if (redis == null) {
+            return;
+        }
+        if (redisSecurityStateTrustworthy.get() && !sentinelInvalidationPending.get()) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        if (nowMs < nextReconcileAllowedAtMs.get()) {
+            return;
+        }
+        if (!reconciliationInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            warmRedisFromDatabase();
+            if (!redisSecurityStateTrustworthy.get() || sentinelInvalidationPending.get()) {
+                recordReconcileBackoff(System.currentTimeMillis());
+            }
+        } catch (Exception ex) {
+            recordReconcileBackoff(System.currentTimeMillis());
+            log.warn("Scheduled Redis revocation reconciliation failed (attempt={}): {}",
+                    consecutiveReconcileFailures.get(), ex.getMessage());
+        } finally {
+            reconciliationInProgress.set(false);
+        }
+    }
+
     public boolean isRedisSecurityStateTrustworthy() {
         return redisSecurityStateTrustworthy.get();
     }
 
     public boolean isSentinelInvalidationPending() {
         return sentinelInvalidationPending.get();
+    }
+
+    public String getActiveSentinelToken() {
+        return activeSentinelToken.get();
+    }
+
+    public boolean isPostgresStoreFailed() {
+        return postgresStoreFailed.get();
     }
 
     public void revokeTokensIssuedBeforeNow(String employeeCode) {
@@ -324,6 +398,16 @@ public class TokenRevocationService {
         }
     }
 
+    private JdbcTemplate requireJdbcTemplateOrRefuseTraffic() {
+        JdbcTemplate jdbc = jdbcTemplateProvider != null ? jdbcTemplateProvider.getIfAvailable() : null;
+        if (jdbc == null) {
+            postgresStoreFailed.set(true);
+            markRedisUntrustworthy();
+            throw new DurableRevocationException("PostgreSQL revocation store is unavailable");
+        }
+        return jdbc;
+    }
+
     private JdbcTemplate requireJdbcTemplate() {
         JdbcTemplate jdbc = jdbcTemplateProvider != null ? jdbcTemplateProvider.getIfAvailable() : null;
         if (jdbc == null) {
@@ -357,6 +441,8 @@ public class TokenRevocationService {
     }
 
     private void invalidateWarmedSentinel(StringRedisTemplate redis) {
+        consecutiveReconcileFailures.set(0);
+        nextReconcileAllowedAtMs.set(0L);
         markRedisUntrustworthy();
         if (tryDeleteSentinel(redis)) {
             sentinelInvalidationPending.set(false);
@@ -401,13 +487,24 @@ public class TokenRevocationService {
     }
 
     private void markRedisUntrustworthy() {
+        activeSentinelToken.set(null);
         redisSecurityStateTrustworthy.set(false);
         publishReadiness(ReadinessState.REFUSING_TRAFFIC);
     }
 
-    private void markRedisTrustworthy() {
+    private void markRedisTrustworthy(String epochToken) {
+        activeSentinelToken.set(epochToken);
         redisSecurityStateTrustworthy.set(true);
+        consecutiveReconcileFailures.set(0);
+        nextReconcileAllowedAtMs.set(0L);
         publishReadiness(ReadinessState.ACCEPTING_TRAFFIC);
+    }
+
+    private void recordReconcileBackoff(long nowMs) {
+        int failures = consecutiveReconcileFailures.incrementAndGet();
+        long backoffMs = Math.min(MAX_RECONCILE_BACKOFF_MS,
+                reconcileBaseDelayMs * (1L << Math.min(failures - 1, 4)));
+        nextReconcileAllowedAtMs.set(nowMs + backoffMs);
     }
 
     private void publishReadiness(ReadinessState state) {
