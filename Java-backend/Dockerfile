@@ -26,7 +26,7 @@ WORKDIR /app
 COPY --from=build /workspace/app.jar app.jar
 USER etms:etms
 
-HEALTHCHECK --interval=15s --timeout=5s --retries=8 --start-period=30s \
+HEALTHCHECK --interval=15s --timeout=10s --retries=12 --start-period=60s \
   CMD sh -c "curl -fsS ${HEALTH_URL} >/dev/null || exit 1"
 
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]

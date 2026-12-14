@@ -65,4 +65,35 @@ class AuthEventConsumerTest {
         verify(authEmployeeCache, times(1)).evictAll();
         verify(tokenRevocationService, times(1)).revokeTokensIssuedBeforeNow("EMP-55");
     }
+
+    @Test
+    void ignoresMissingUserAccountGracefullyOnEmployeeDeactivation() {
+        AuthEventConsumer consumer = new AuthEventConsumer(
+                processedEventRepository,
+                userAccountRepository,
+                authEmployeeCache,
+                tokenRevocationService,
+                new SimpleMeterRegistry()
+        );
+
+        when(userAccountRepository.findByEmployeeId(77L)).thenReturn(Optional.empty());
+        when(processedEventRepository.existsByConsumerGroupAndEventId(
+                AuthEventConsumer.ONBOARDING_GROUP, "emp-evt-no-account")).thenReturn(false);
+
+        String payload = """
+                {
+                  "eventId": "emp-evt-no-account",
+                  "eventType": "EmployeeStatusChanged",
+                  "aggregateId": "77",
+                  "data": { "employeeId": 77, "employeeCode": "EMP-77", "active": false }
+                }
+                """;
+
+        consumer.onEmployeeEvent(payload);
+
+        verify(userAccountRepository, never()).save(any());
+        verifyNoInteractions(tokenRevocationService);
+        verify(processedEventRepository, times(1)).save(any(ProcessedEvent.class));
+        verify(authEmployeeCache, times(1)).evictAll();
+    }
 }

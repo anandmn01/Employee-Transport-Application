@@ -12,6 +12,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
@@ -35,28 +36,48 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     public static final String ACCESS_TOKEN_COOKIE = "ETMS_ACCESS_TOKEN";
     public static final String AUTH_VIA_COOKIE_ATTR = "etms.auth.viaCookie";
+    static final String REVOKED_BEFORE_PREFIX = "auth:revoked-before:";
+    static final String REVOKED_JTI_PREFIX = "auth:revoked-jti:";
+    static final String WARMED_SENTINEL_KEY = "auth:revocation:warmed";
 
     private static final Logger log = LoggerFactory.getLogger(JwtAuthenticationFilter.class);
-    private static final String REVOKED_BEFORE_PREFIX = "auth:revoked-before:";
-    private static final String REVOKED_JTI_PREFIX = "auth:revoked-jti:";
     private static final int MAX_LOCAL_CACHE_ENTRIES = 10_000;
 
     private final JwtService jwtService;
-    private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
+    private final RevocationRedisClient revocationRedisClient;
+    private final DurableRevocationLookup durableRevocationLookup;
     private final RevocationFailurePolicy failurePolicy;
 
-    // L1 fallback cache retaining recently observed revocations during brief Redis outages
+    // L1 fallback cache retaining recently observed revocations during brief outages
     private final Map<String, Long> localUserCutoffCache = new ConcurrentHashMap<>();
     private final Map<String, Long> localJtiRevokedCache = new ConcurrentHashMap<>();
 
+    @Autowired
     public JwtAuthenticationFilter(
             JwtService jwtService,
-            ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+            RevocationRedisClient revocationRedisClient,
+            DurableRevocationLookup durableRevocationLookup,
             @Value("${app.security.revocation.failure-policy:FAIL_OPEN}")
             RevocationFailurePolicy failurePolicy) {
         this.jwtService = jwtService;
-        this.redisTemplateProvider = redisTemplateProvider;
+        this.revocationRedisClient = revocationRedisClient;
+        this.durableRevocationLookup = durableRevocationLookup;
         this.failurePolicy = failurePolicy != null ? failurePolicy : RevocationFailurePolicy.FAIL_OPEN;
+    }
+
+    JwtAuthenticationFilter(
+            JwtService jwtService,
+            ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+            RevocationFailurePolicy failurePolicy) {
+        this(jwtService, new RevocationRedisClient(redisTemplateProvider), null, failurePolicy);
+    }
+
+    JwtAuthenticationFilter(
+            JwtService jwtService,
+            ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+            DurableRevocationLookup durableRevocationLookup,
+            RevocationFailurePolicy failurePolicy) {
+        this(jwtService, new RevocationRedisClient(redisTemplateProvider), durableRevocationLookup, failurePolicy);
     }
 
     @Override
@@ -147,9 +168,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             return RevocationDecision.REVOKED;
         }
 
-        StringRedisTemplate redis = redisTemplateProvider.getIfAvailable();
+        StringRedisTemplate redis = revocationRedisClient.getTemplate();
         if (redis == null) {
-            return handleStoreUnavailable(employeeCode, "Redis template unavailable");
+            return verifyDurableFallback(employeeCode, jti, issuedAt, expiration, "Redis template unavailable");
         }
 
         try {
@@ -164,29 +185,69 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 }
             }
 
-            if (employeeCode != null && issuedAt != null) {
+            if (employeeCode != null) {
                 String cutoffRaw = redis.opsForValue().get(REVOKED_BEFORE_PREFIX + employeeCode);
                 if (cutoffRaw != null && !cutoffRaw.isBlank()) {
                     long cutoffEpochSec = Long.parseLong(cutoffRaw.trim());
                     rememberLocalCutoff(employeeCode, cutoffEpochSec);
-                    if (issuedAt.toInstant().getEpochSecond() < cutoffEpochSec) {
+                    if (issuedAt == null || issuedAt.toInstant().getEpochSecond() < cutoffEpochSec) {
                         return RevocationDecision.REVOKED;
                     }
                 }
             }
+
+            if (durableRevocationLookup != null) {
+                String warmed = redis.opsForValue().get(WARMED_SENTINEL_KEY);
+                if (!"1".equals(warmed)) {
+                    // Cold or restarted empty Redis: confirm durably via PostgreSQL-backed auth-service
+                    return verifyDurableFallback(employeeCode, jti, issuedAt, expiration,
+                            "Redis revocation cache is cold/unwarmed");
+                }
+            }
             return RevocationDecision.ALLOWED;
         } catch (Exception ex) {
-            return handleStoreUnavailable(employeeCode, ex.getMessage());
+            return verifyDurableFallback(employeeCode, jti, issuedAt, expiration, ex.getMessage());
+        }
+    }
+
+    private RevocationDecision verifyDurableFallback(
+            String employeeCode,
+            String jti,
+            Date issuedAt,
+            Date expiration,
+            String redisReason) {
+        if (durableRevocationLookup == null) {
+            return handleStoreUnavailable(employeeCode, redisReason);
+        }
+        try {
+            Long issuedAtSec = issuedAt != null ? issuedAt.toInstant().getEpochSecond() : null;
+            boolean revoked = durableRevocationLookup.isRevoked(employeeCode, jti, issuedAtSec);
+            if (revoked) {
+                long nowEpochSec = System.currentTimeMillis() / 1000L;
+                if (jti != null && !jti.isBlank()) {
+                    long expEpochSec = expiration != null
+                            ? expiration.toInstant().getEpochSecond()
+                            : nowEpochSec + 3600L;
+                    rememberLocalJti(jti, expEpochSec);
+                } else if (employeeCode != null && issuedAtSec != null) {
+                    rememberLocalCutoff(employeeCode, issuedAtSec + 1L);
+                }
+                return RevocationDecision.REVOKED;
+            }
+            return RevocationDecision.ALLOWED;
+        } catch (Exception durableEx) {
+            return handleStoreUnavailable(employeeCode,
+                    redisReason + "; durable fallback error: " + durableEx.getMessage());
         }
     }
 
     private RevocationDecision handleStoreUnavailable(String employeeCode, String reason) {
         if (failurePolicy == RevocationFailurePolicy.FAIL_CLOSED) {
-            log.error("Rejecting request for {} under FAIL_CLOSED revocation policy (Redis error: {})",
+            log.error("Rejecting request for {} under FAIL_CLOSED revocation policy ({})",
                     employeeCode, reason);
             return RevocationDecision.STORE_UNAVAILABLE_FAIL_CLOSED;
         }
-        log.warn("Token revocation check bypassed for {} under FAIL_OPEN policy (Redis error: {})",
+        log.warn("Token revocation check bypassed for {} under FAIL_OPEN policy ({})",
                 employeeCode, reason);
         return RevocationDecision.ALLOWED;
     }
@@ -202,9 +263,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 localJtiRevokedCache.remove(jti);
             }
         }
-        if (employeeCode != null && issuedAt != null) {
+        if (employeeCode != null) {
             Long cutoffEpochSec = localUserCutoffCache.get(employeeCode);
-            if (cutoffEpochSec != null && issuedAt.toInstant().getEpochSecond() < cutoffEpochSec) {
+            if (cutoffEpochSec != null
+                    && (issuedAt == null || issuedAt.toInstant().getEpochSecond() < cutoffEpochSec)) {
                 return true;
             }
         }

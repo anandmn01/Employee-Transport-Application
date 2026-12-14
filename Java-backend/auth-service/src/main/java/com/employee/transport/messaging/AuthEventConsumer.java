@@ -82,14 +82,23 @@ public class AuthEventConsumer {
                 && employeeCode != null) {
             Long empId = parseLongSafe(aggregateId);
             if (empId != null) {
-                userAccountRepository.findByEmployeeId(empId).ifPresent(account -> {
+                var accountOpt = userAccountRepository.findByEmployeeId(empId);
+                if (accountOpt.isEmpty()) {
+                    log.info("Skipping JWT revocation for deactivated employeeCode={} employeeId={} (no login account provisioned)",
+                            employeeCode, empId);
+                } else {
+                    var account = accountOpt.get();
                     account.setTokenValidAfter(Instant.now());
                     userAccountRepository.save(account);
-                });
+                    tokenRevocationService.revokeTokensIssuedBeforeNow(employeeCode);
+                    log.info("Revoked active JWTs after employee deactivation event employeeCode={} eventId={}",
+                            employeeCode, eventId);
+                }
+            } else {
+                tokenRevocationService.revokeTokensIssuedBeforeNow(employeeCode);
+                log.info("Revoked active JWTs after employee deactivation event employeeCode={} eventId={}",
+                        employeeCode, eventId);
             }
-            tokenRevocationService.revokeTokensIssuedBeforeNow(employeeCode);
-            log.info("Revoked active JWTs after employee deactivation event employeeCode={} eventId={}",
-                    employeeCode, eventId);
         } else if ("EmployeeCreated".equals(eventType)) {
             log.info("Auth onboarding consumer synced EmployeeCreated employeeCode={} eventId={}",
                     employeeCode, eventId);

@@ -9,6 +9,7 @@ import com.employee.transport.dto.PasswordResetRequest;
 import com.employee.transport.security.JwtService;
 import com.employee.transport.service.AdminBootstrapService;
 import com.employee.transport.service.AuthService;
+import io.jsonwebtoken.Claims;
 
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
@@ -19,6 +20,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
@@ -88,15 +90,23 @@ public class AuthController {
 
         String token = resolveToken(request);
         java.util.Date issuedAt = null;
+        String jti = null;
         if (token != null && !token.isBlank()) {
+            final Claims claims;
             try {
-                issuedAt = jwtService.parseAndValidateClaims(token).getIssuedAt();
-            } catch (Exception ignored) {
-                issuedAt = null;
+                claims = jwtService.parseAndValidateClaims(token);
+            } catch (Exception ex) {
+                throw new BadCredentialsException("Invalid or expired session token.");
+            }
+            issuedAt = claims.getIssuedAt();
+            jti = claims.getId();
+            if (jti == null || jti.isBlank() || issuedAt == null) {
+                throw new BadCredentialsException(
+                        "Session token is missing required verification claims.");
             }
         }
         LoginResponse me = authService.getCurrentUserVerified(
-                authentication.getName(), issuedAt);
+                authentication.getName(), issuedAt, jti);
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok();
         if (!hasCookie(request, XSRF_TOKEN_COOKIE)) {
             ResponseCookie xsrfCookie = ResponseCookie.from(XSRF_TOKEN_COOKIE, UUID.randomUUID().toString())

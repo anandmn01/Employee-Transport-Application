@@ -25,7 +25,10 @@ public class EmployeeOutboxRelayScheduler {
     private static final Logger log = LoggerFactory.getLogger(EmployeeOutboxRelayScheduler.class);
     static final int MAX_RETRIES = 5;
     static final int BATCH_SIZE = 50;
-    static final Duration DEFAULT_LEASE = Duration.ofSeconds(30);
+    static final long SEND_TIMEOUT_SECONDS = 5L;
+    static final long LEASE_HEADROOM_SECONDS = 60L;
+    static final Duration DEFAULT_LEASE = Duration.ofSeconds(
+            BATCH_SIZE * SEND_TIMEOUT_SECONDS + LEASE_HEADROOM_SECONDS);
 
     private final EmployeeOutboxTransactionStore transactionStore;
     @SuppressWarnings("rawtypes")
@@ -41,9 +44,11 @@ public class EmployeeOutboxRelayScheduler {
             EmployeeOutboxTransactionStore transactionStore,
             ObjectProvider<KafkaTemplate> kafkaTemplateProvider,
             MeterRegistry meterRegistry,
-            @Value("${app.kafka.enabled:true}") boolean enabled) {
+            @Value("${app.kafka.enabled:true}") boolean enabled,
+            @Value("${app.outbox.lease-seconds:310}") long leaseSeconds) {
         this(transactionStore, kafkaTemplateProvider, meterRegistry, enabled,
-                "emp-relay-" + UUID.randomUUID().toString().substring(0, 8), DEFAULT_LEASE);
+                "emp-relay-" + UUID.randomUUID().toString().substring(0, 8),
+                Duration.ofSeconds(Math.max(10L, leaseSeconds)));
     }
 
     @SuppressWarnings("rawtypes")
@@ -75,8 +80,27 @@ public class EmployeeOutboxRelayScheduler {
 
         List<OutboxEvent> claimed = transactionStore.claimBatch(
                 EmployeeOutboxPublisher.SERVICE_NAME, workerId, leaseDuration, BATCH_SIZE);
+        if (claimed.isEmpty()) {
+            return;
+        }
 
-        for (OutboxEvent event : claimed) {
+        long renewThresholdNanos = Math.max(1L, leaseDuration.toNanos() / 2);
+        long lastRenewedNanos = System.nanoTime();
+
+        for (int i = 0; i < claimed.size(); i++) {
+            if (i > 0 && (System.nanoTime() - lastRenewedNanos) >= renewThresholdNanos) {
+                List<Long> remainingIds = claimed.subList(i, claimed.size())
+                        .stream()
+                        .map(OutboxEvent::getId)
+                        .toList();
+                int renewed = transactionStore.renewBatchLease(remainingIds, workerId, leaseDuration);
+                if (renewed > 0) {
+                    meterRegistry.counter("etms.outbox.lease_renewed").increment(renewed);
+                }
+                lastRenewedNanos = System.nanoTime();
+            }
+
+            OutboxEvent event = claimed.get(i);
             try {
                 ProducerRecord record = new ProducerRecord(
                         event.getTopic(),
@@ -92,18 +116,25 @@ public class EmployeeOutboxRelayScheduler {
                             "traceId", event.getTraceId().getBytes(StandardCharsets.UTF_8)));
                 }
 
-                kafkaTemplate.send(record).get(5, TimeUnit.SECONDS);
+                kafkaTemplate.send(record).get(SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
                 boolean updated = transactionStore.markPublished(event.getId(), workerId);
-                if (!updated) {
-                    log.warn("Skipped employee markPublished for eventId={} because lease was reclaimed",
-                            event.getEventId());
+                if (updated) {
+                    meterRegistry.counter("etms.outbox.published", "eventType", event.getEventType())
+                            .increment();
+                } else {
+                    meterRegistry.counter("etms.outbox.lease_lost", "eventType", event.getEventType())
+                            .increment();
+                    log.warn("Skipped employee markPublished for eventId={} worker={} because lease was reclaimed",
+                            event.getEventId(), workerId);
                 }
-                meterRegistry.counter("etms.outbox.published", "eventType", event.getEventType())
-                        .increment();
             } catch (Exception ex) {
-                transactionStore.markFailed(
+                boolean updated = transactionStore.markFailed(
                         event.getId(), workerId, event.getRetryCount(), MAX_RETRIES, ex.getMessage());
+                if (!updated) {
+                    meterRegistry.counter("etms.outbox.lease_lost", "eventType", event.getEventType())
+                            .increment();
+                }
                 meterRegistry.counter("etms.outbox.failed", "eventType", event.getEventType())
                         .increment();
                 log.warn("Employee outbox publish failed eventId={} worker={}: {}",

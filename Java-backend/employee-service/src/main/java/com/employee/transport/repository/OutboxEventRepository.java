@@ -78,4 +78,18 @@ public interface OutboxEventRepository extends JpaRepository<OutboxEvent, Long> 
             @Param("nextAttemptAt") OffsetDateTime nextAttemptAt,
             @Param("lastError") String lastError
     );
+
+    @Modifying
+    @Query("""
+        UPDATE OutboxEvent o
+        SET o.claimedUntil = :leaseUntil
+        WHERE o.id IN :ids
+          AND o.claimedBy = :workerId
+          AND o.status = 'PROCESSING'
+    """)
+    int renewLeaseIfOwned(
+            @Param("ids") List<Long> ids,
+            @Param("workerId") String workerId,
+            @Param("leaseUntil") OffsetDateTime leaseUntil
+    );
 }

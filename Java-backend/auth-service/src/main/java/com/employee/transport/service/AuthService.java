@@ -75,6 +75,15 @@ public class AuthService {
 
     @Transactional(readOnly = true)
     public LoginResponse getCurrentUserVerified(String employeeCode, Date tokenIssuedAt) {
+        return getCurrentUserVerified(employeeCode, tokenIssuedAt, null);
+    }
+
+    @Transactional(readOnly = true)
+    public LoginResponse getCurrentUserVerified(String employeeCode, Date tokenIssuedAt, String jti) {
+        if (jti != null && tokenRevocationService.isJtiRevoked(jti)) {
+            throw new BadCredentialsException(
+                    "Session has been revoked. Please sign in again.");
+        }
         EmployeeDetails employee = employeeClient
                 .findByEmployeeCode(employeeCode)
                 .orElseThrow(() -> new IllegalArgumentException(
@@ -89,7 +98,11 @@ public class AuthService {
             throw new IllegalStateException("Account or employee is inactive.");
         }
 
-        if (tokenIssuedAt != null && account.getTokenValidAfter() != null) {
+        if (account.getTokenValidAfter() != null) {
+            if (tokenIssuedAt == null) {
+                throw new BadCredentialsException(
+                        "Session timestamp is missing. Please sign in again.");
+            }
             Instant cutoffSec = account.getTokenValidAfter().truncatedTo(ChronoUnit.SECONDS);
             if (tokenIssuedAt.toInstant().isBefore(cutoffSec)) {
                 throw new BadCredentialsException(
@@ -198,15 +211,21 @@ public class AuthService {
         if (token == null || token.isBlank()) {
             return;
         }
+        final Claims claims;
         try {
-            Claims claims = jwtService.parseAndValidateClaims(token);
+            claims = jwtService.parseAndValidateClaims(token);
+        } catch (JwtException | IllegalArgumentException ignored) {
+            // Token already expired or invalid
+            return;
+        }
+        if (claims.getId() != null && !claims.getId().isBlank()) {
             Date expiration = claims.getExpiration();
             Duration ttl = expiration != null
                     ? Duration.between(Instant.now(), expiration.toInstant())
                     : Duration.ofHours(1);
             tokenRevocationService.revokeTokenId(claims.getId(), ttl);
-        } catch (JwtException | IllegalArgumentException ignored) {
-            // Token already expired or invalid
+        } else if (claims.getSubject() != null && !claims.getSubject().isBlank()) {
+            tokenRevocationService.revokeTokensIssuedBeforeNow(claims.getSubject());
         }
     }
 }

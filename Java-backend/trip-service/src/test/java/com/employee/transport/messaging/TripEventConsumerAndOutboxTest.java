@@ -33,6 +33,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -206,6 +207,125 @@ class TripEventConsumerAndOutboxTest {
     }
 
     @Test
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void slowBatchRenewsLeaseAndPublishExceedingFullLeaseIsFencedCleanly() throws Exception {
+        assertTrue(OutboxRelayScheduler.DEFAULT_LEASE.getSeconds()
+                        >= OutboxRelayScheduler.BATCH_SIZE * OutboxRelayScheduler.SEND_TIMEOUT_SECONDS,
+                "Default lease must exceed worst-case 50*5s blocking send time");
+
+        OutboxTransactionStore store = new OutboxTransactionStore(outboxEventRepository);
+        SimpleMeterRegistry metrics = new SimpleMeterRegistry();
+
+        OutboxEvent e1 = outboxEvent(11L, "evt-slow-1", "trip-11");
+        OutboxEvent e2 = outboxEvent(12L, "evt-slow-2", "trip-12");
+        OutboxEvent e3 = outboxEvent(13L, "evt-slow-3", "trip-13");
+
+        // 1. Batch takes ~210ms total vs 120ms lease -> heartbeat renews lease mid-batch
+        when(kafkaTemplateProvider.getIfAvailable()).thenReturn(kafkaTemplate);
+        when(outboxEventRepository.claimDueEvents(
+                eq(OutboxPublisher.SERVICE_NAME), eq("renew-worker"), any(), eq(50)))
+                .thenReturn(List.of(e1, e2, e3));
+        when(outboxEventRepository.renewLeaseIfOwned(anyList(), eq("renew-worker"), any())).thenReturn(2);
+        when(outboxEventRepository.markPublishedIfOwned(anyLong(), eq("renew-worker"), any())).thenReturn(1);
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenAnswer(inv -> {
+            Thread.sleep(70);
+            return CompletableFuture.completedFuture(null);
+        });
+
+        OutboxRelayScheduler renewingScheduler = new OutboxRelayScheduler(
+                store, kafkaTemplateProvider, metrics, true, "renew-worker", Duration.ofMillis(120));
+        renewingScheduler.publishPendingEvents();
+
+        verify(outboxEventRepository, atLeastOnce())
+                .renewLeaseIfOwned(argThat(ids -> ids.contains(13L)), eq("renew-worker"), any(OffsetDateTime.class));
+        assertTrue(metrics.counter("etms.outbox.lease_renewed").count() >= 1.0);
+        assertEquals(3.0, metrics.counter("etms.outbox.published", "eventType", "TripConfirmed").count());
+
+        // 2. Single Kafka send hangs past full 80ms lease -> another worker reclaims & publishes -> slow worker fenced
+        OutboxEvent stalled = outboxEvent(99L, "evt-stalled", "trip-99");
+        stalled.setStatus("PENDING");
+        stalled.setNextAttemptAt(OffsetDateTime.now().minusSeconds(1));
+        AtomicReference<String> owner = new AtomicReference<>(null);
+        AtomicReference<String> status = new AtomicReference<>("PENDING");
+
+        OutboxEventRepository stalledRepo = mock(OutboxEventRepository.class);
+        OutboxTransactionStore sharedStore = new OutboxTransactionStore(stalledRepo);
+
+        when(stalledRepo.claimDueEvents(eq(OutboxPublisher.SERVICE_NAME), anyString(), any(), eq(50)))
+                .thenAnswer(inv -> {
+                    String caller = inv.getArgument(1);
+                    if ("PENDING".equals(status.get()) || ("PROCESSING".equals(status.get()) && "slow-worker".equals(owner.get()))) {
+                        status.set("PROCESSING");
+                        owner.set(caller);
+                        stalled.setClaimedBy(caller);
+                        return List.of(stalled);
+                    }
+                    return List.of();
+                });
+        when(stalledRepo.markPublishedIfOwned(eq(99L), anyString(), any())).thenAnswer(inv -> {
+            String caller = inv.getArgument(1);
+            if (caller.equals(owner.get())) {
+                status.set("PUBLISHED");
+                owner.set(null);
+                return 1;
+            }
+            return 0;
+        });
+
+        CountDownLatch slowSendStarted = new CountDownLatch(1);
+        CountDownLatch fastWorkerDone = new CountDownLatch(1);
+
+        KafkaTemplate slowTemplate = mock(KafkaTemplate.class);
+        when(slowTemplate.send(any(ProducerRecord.class))).thenAnswer(inv -> {
+            slowSendStarted.countDown();
+            assertTrue(fastWorkerDone.await(5, TimeUnit.SECONDS));
+            return CompletableFuture.completedFuture(null);
+        });
+        KafkaTemplate fastTemplate = mock(KafkaTemplate.class);
+        when(fastTemplate.send(any(ProducerRecord.class)))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        ObjectProvider<KafkaTemplate> slowProvider = mock(ObjectProvider.class);
+        when(slowProvider.getIfAvailable()).thenReturn(slowTemplate);
+        ObjectProvider<KafkaTemplate> fastProvider = mock(ObjectProvider.class);
+        when(fastProvider.getIfAvailable()).thenReturn(fastTemplate);
+
+        SimpleMeterRegistry slowMetrics = new SimpleMeterRegistry();
+        OutboxRelayScheduler slowWorker = new OutboxRelayScheduler(
+                sharedStore, slowProvider, slowMetrics, true, "slow-worker", Duration.ofMillis(80));
+        OutboxRelayScheduler fastWorker = new OutboxRelayScheduler(
+                sharedStore, fastProvider, new SimpleMeterRegistry(), true, "fast-worker", Duration.ofMillis(80));
+
+        try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+            Future<?> slowFuture = pool.submit(slowWorker::publishPendingEvents);
+            assertTrue(slowSendStarted.await(5, TimeUnit.SECONDS));
+            Thread.sleep(95); // exceeds 80ms lease while slow-worker is blocked in Kafka I/O
+            fastWorker.publishPendingEvents();
+            fastWorkerDone.countDown();
+            slowFuture.get(5, TimeUnit.SECONDS);
+        }
+
+        assertEquals("PUBLISHED", status.get());
+        assertEquals(1.0, slowMetrics.counter("etms.outbox.lease_lost", "eventType", "TripConfirmed").count());
+        assertEquals(0.0, slowMetrics.counter("etms.outbox.published", "eventType", "TripConfirmed").count());
+    }
+
+    private static OutboxEvent outboxEvent(Long id, String eventId, String key) {
+        OutboxEvent ev = new OutboxEvent();
+        ReflectionTestUtils.setField(ev, "id", id);
+        ev.setEventId(eventId);
+        ev.setServiceName(OutboxPublisher.SERVICE_NAME);
+        ev.setAggregateType("TRIP");
+        ev.setAggregateId("1");
+        ev.setEventType("TripConfirmed");
+        ev.setTopic(OutboxPublisher.TRIP_EVENTS_TOPIC);
+        ev.setEventKey(key);
+        ev.setPayload("{\"eventId\":\"" + eventId + "\"}");
+        ev.setStatus("PROCESSING");
+        return ev;
+    }
+
+    @Test
     void tripEventConsumerIsIdempotentAfterCrashAndEvictsCachesOnCatalogChange() {
         TripEventConsumer consumer = new TripEventConsumer(
                 processedEventRepository, tripAuditLogRepository,
@@ -277,5 +397,61 @@ class TripEventConsumerAndOutboxTest {
 
         consumer.onTripEventDlt(poisonJson, "trip-events-dlt");
         assertEquals(1.0, registry.counter("etms.kafka.dlt", "topic", "trip-events-dlt").count());
+    }
+
+    @Test
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void outboxRepublishesWhenKafkaSucceedsButDbStatusUpdateFailsAndConsumerDeduplicates() {
+        OutboxTransactionStore store = new OutboxTransactionStore(outboxEventRepository);
+        SimpleMeterRegistry metrics = new SimpleMeterRegistry();
+
+        OutboxEvent event = outboxEvent(55L, "evt-db-status-fail", "trip-55");
+        String payload = """
+                {
+                  "eventId": "evt-db-status-fail",
+                  "eventType": "TripConfirmed",
+                  "aggregateType": "TRIP",
+                  "aggregateId": "55",
+                  "data": { "passengerCount": 2 }
+                }
+                """;
+        event.setPayload(payload);
+
+        // Poll #1 claims and Kafka send succeeds, then markPublishedIfOwned fails on DB error; Poll #2 recovers & marks PUBLISHED
+        when(kafkaTemplateProvider.getIfAvailable()).thenReturn(kafkaTemplate);
+        when(outboxEventRepository.claimDueEvents(
+                eq(OutboxPublisher.SERVICE_NAME), eq("relay-retry"), any(), eq(50)))
+                .thenReturn(List.of(event), List.of(event));
+
+        List<String> brokerDeliveredPayloads = new CopyOnWriteArrayList<>();
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenAnswer(inv -> {
+            brokerDeliveredPayloads.add((String) ((ProducerRecord) inv.getArgument(0)).value());
+            return CompletableFuture.completedFuture(null);
+        });
+        when(outboxEventRepository.markPublishedIfOwned(eq(55L), eq("relay-retry"), any()))
+                .thenThrow(new RuntimeException("DB connection dropped before PUBLISHED commit"))
+                .thenReturn(1);
+
+        OutboxRelayScheduler relay = new OutboxRelayScheduler(
+                store, kafkaTemplateProvider, metrics, true, "relay-retry", Duration.ofSeconds(30));
+
+        relay.publishPendingEvents();
+        assertEquals(1.0, metrics.counter("etms.outbox.failed", "eventType", "TripConfirmed").count());
+        relay.publishPendingEvents();
+
+        assertEquals(2, brokerDeliveredPayloads.size());
+        assertEquals(1.0, metrics.counter("etms.outbox.published", "eventType", "TripConfirmed").count());
+
+        // Consumer receives both at-least-once deliveries yet persists side effects exactly once
+        TripEventConsumer consumer = new TripEventConsumer(
+                processedEventRepository, tripAuditLogRepository, cacheManagerProvider, metrics);
+        when(processedEventRepository.existsByConsumerGroupAndEventId(
+                TripEventConsumer.AUDIT_GROUP, "evt-db-status-fail")).thenReturn(false, true);
+
+        for (String delivered : brokerDeliveredPayloads) {
+            consumer.onTripEvent(delivered, "trip-55");
+        }
+        verify(processedEventRepository, times(1)).save(any(ProcessedEvent.class));
+        verify(tripAuditLogRepository, times(1)).save(any(TripAuditLog.class));
     }
 }

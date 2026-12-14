@@ -96,6 +96,12 @@ public class AuthExceptionHandler {
                 null);
     }
 
+    @ExceptionHandler(DurableRevocationException.class)
+    public ResponseEntity<Map<String, Object>> handleDurableRevocationFailure(
+            DurableRevocationException exception) {
+        return buildError(HttpStatus.SERVICE_UNAVAILABLE, exception.getMessage(), null);
+    }
+
     @ExceptionHandler(DownstreamServiceUnavailableException.class)
     public ResponseEntity<Map<String, Object>> handleDownstreamUnavailable(
             DownstreamServiceUnavailableException exception) {

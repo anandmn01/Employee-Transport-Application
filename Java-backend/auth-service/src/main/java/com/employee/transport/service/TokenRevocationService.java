@@ -1,70 +1,421 @@
 package com.employee.transport.service;
 
+import com.employee.transport.exception.DurableRevocationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.ReadinessState;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Records token revocation markers in Redis:
- * - auth:revoked-before:<employeeCode> for password resets, changes, and deactivation
- * - auth:revoked-jti:<jti> for explicit single-session logout
+ * Records and queries token revocation markers across BOTH:
+ * 1) Isolated non-evicting Redis (redis-security) for O(1) Gateway validation
+ * 2) Durable PostgreSQL storage (V5 user_accounts.token_valid_after + V7 revoked_tokens)
+ *
+ * If Redis writes fail, the warmed sentinel key is invalidated so API Gateway immediately falls back
+ * to PostgreSQL-backed revocation verification instead of trusting stale cache state.
  */
 @Service
 public class TokenRevocationService {
 
+    public static final String REVOKED_BEFORE_PREFIX = "auth:revoked-before:";
+    public static final String REVOKED_JTI_PREFIX = "auth:revoked-jti:";
+    public static final String WARMED_SENTINEL_KEY = "auth:revocation:warmed";
+    public static final String SENTINEL_INVALIDATED_VALUE = "INVALIDATED";
+
     private static final Logger log = LoggerFactory.getLogger(TokenRevocationService.class);
-    private static final String REVOKED_BEFORE_PREFIX = "auth:revoked-before:";
-    private static final String REVOKED_JTI_PREFIX = "auth:revoked-jti:";
     private static final Duration RETENTION = Duration.ofHours(25);
 
-    private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
+    private final RevocationRedisClient revocationRedisClient;
+    private final ObjectProvider<JdbcTemplate> jdbcTemplateProvider;
+    private final ObjectProvider<ApplicationEventPublisher> eventPublisherProvider;
+    private final AtomicBoolean sentinelInvalidationPending = new AtomicBoolean(false);
+    private final AtomicBoolean redisSecurityStateTrustworthy = new AtomicBoolean(false);
 
-    public TokenRevocationService(ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
-        this.redisTemplateProvider = redisTemplateProvider;
+    @Autowired
+    public TokenRevocationService(
+            RevocationRedisClient revocationRedisClient,
+            ObjectProvider<JdbcTemplate> jdbcTemplateProvider,
+            ObjectProvider<ApplicationEventPublisher> eventPublisherProvider) {
+        this.revocationRedisClient = revocationRedisClient;
+        this.jdbcTemplateProvider = jdbcTemplateProvider;
+        this.eventPublisherProvider = eventPublisherProvider;
+    }
+
+    public TokenRevocationService(
+            RevocationRedisClient revocationRedisClient,
+            ObjectProvider<JdbcTemplate> jdbcTemplateProvider) {
+        this(revocationRedisClient, jdbcTemplateProvider, null);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmRedisFromDatabase() {
+        markRedisUntrustworthy();
+        StringRedisTemplate redis = revocationRedisClient.getTemplate();
+        boolean sentinelDeleted = false;
+        if (redis != null) {
+            sentinelDeleted = tryDeleteSentinel(redis);
+            if (!sentinelDeleted) {
+                // DEL failed while Redis may still serve stale "1" to Gateway: immediately attempt
+                // overwrite / expiry fallback so Gateway refuses the warmed-cache fast path.
+                boolean fallbackInvalidated = tryFallbackSentinelInvalidation(redis);
+                sentinelInvalidationPending.set(!fallbackInvalidated);
+            }
+        }
+
+        JdbcTemplate jdbc = requireJdbcTemplate();
+
+        final List<Object[]> revokedJtis;
+        final List<Object[]> cutoffs;
+        try {
+            revokedJtis = jdbc.query(
+                    "SELECT jti, expires_at FROM public.revoked_tokens WHERE expires_at > CURRENT_TIMESTAMP",
+                    (rs, rowNum) -> new Object[]{rs.getString("jti"), rs.getTimestamp("expires_at")});
+
+            cutoffs = jdbc.query("""
+                    SELECT e.employee_code, ua.token_valid_after
+                    FROM public.user_accounts ua
+                    JOIN public.employees e ON ua.employee_id = e.id
+                    WHERE ua.token_valid_after IS NOT NULL
+                    """,
+                    (rs, rowNum) -> new Object[]{rs.getString("employee_code"), rs.getTimestamp("token_valid_after")});
+        } catch (Exception ex) {
+            throw new DurableRevocationException(
+                    "Unable to query PostgreSQL durable revocation store during Redis reconciliation", ex);
+        }
+
+        if (redis == null) {
+            return;
+        }
+        if (!sentinelDeleted) {
+            log.error("Startup sentinel deletion failed for {}; keeping Redis security state untrusted and Auth Service readiness unhealthy",
+                    WARMED_SENTINEL_KEY);
+            return;
+        }
+
+        try {
+            Instant now = Instant.now();
+            for (Object[] row : revokedJtis) {
+                String jti = (String) row[0];
+                Timestamp exp = (Timestamp) row[1];
+                if (jti == null || exp == null) {
+                    continue;
+                }
+                Duration ttl = Duration.between(now, exp.toInstant());
+                if (!ttl.isNegative() && !ttl.isZero()) {
+                    redis.opsForValue().set(REVOKED_JTI_PREFIX + jti.trim(), "1", ttl);
+                }
+            }
+
+            for (Object[] row : cutoffs) {
+                String code = (String) row[0];
+                Timestamp cutoff = (Timestamp) row[1];
+                if (code == null || cutoff == null) {
+                    continue;
+                }
+                redis.opsForValue().set(
+                        REVOKED_BEFORE_PREFIX + code.trim(),
+                        String.valueOf(cutoff.toInstant().getEpochSecond()),
+                        RETENTION);
+            }
+
+            // Only publish WARMED_SENTINEL_KEY after DB queries and full Redis synchronization succeed.
+            redis.opsForValue().set(WARMED_SENTINEL_KEY, "1", RETENTION);
+            sentinelInvalidationPending.set(false);
+            markRedisTrustworthy();
+            log.info("Warmed security revocation Redis cache from PostgreSQL durable store (jtis={}, cutoffs={})",
+                    revokedJtis.size(), cutoffs.size());
+        } catch (Exception ex) {
+            invalidateWarmedSentinel(redis);
+            log.warn("Unable to populate security revocation cache in Redis; leaving {} absent: {}",
+                    WARMED_SENTINEL_KEY, ex.getMessage());
+        }
+    }
+
+    public boolean isRedisSecurityStateTrustworthy() {
+        return redisSecurityStateTrustworthy.get();
+    }
+
+    public boolean isSentinelInvalidationPending() {
+        return sentinelInvalidationPending.get();
     }
 
     public void revokeTokensIssuedBeforeNow(String employeeCode) {
         if (employeeCode == null || employeeCode.isBlank()) {
-            return;
+            throw new IllegalArgumentException("Employee code must not be blank");
         }
-        StringRedisTemplate redis = redisTemplateProvider.getIfAvailable();
-        if (redis == null) {
-            return;
-        }
+        String normalizedCode = employeeCode.trim();
+        Instant cutoff = Instant.now();
+
+        JdbcTemplate jdbc = requireJdbcTemplate();
+        int updatedRows;
         try {
-            long cutoffEpochSeconds = Instant.now().getEpochSecond();
-            redis.opsForValue().set(
-                    REVOKED_BEFORE_PREFIX + employeeCode.trim(),
-                    String.valueOf(cutoffEpochSeconds),
-                    RETENTION
-            );
+            updatedRows = jdbc.update("""
+                    UPDATE public.user_accounts ua
+                    SET token_valid_after = GREATEST(COALESCE(ua.token_valid_after, ?), ?)
+                    FROM public.employees e
+                    WHERE ua.employee_id = e.id
+                      AND e.employee_code = ?
+                    """, Timestamp.from(cutoff), Timestamp.from(cutoff), normalizedCode);
         } catch (Exception ex) {
-            log.warn("Unable to write token revocation marker to Redis for {}: {}",
-                    employeeCode, ex.getMessage());
+            log.error("Failed to persist durable user-wide token revocation cutoff for {}: {}",
+                    normalizedCode, ex.getMessage());
+            throw new DurableRevocationException(
+                    "Unable to record durable user revocation cutoff; please retry.", ex);
         }
+
+        if (updatedRows <= 0) {
+            log.warn("User-wide revocation skipped/rejected: no user_accounts row matched employeeCode={}",
+                    normalizedCode);
+            throw new IllegalArgumentException(
+                    "User account not found for employee: " + normalizedCode);
+        }
+
+        writeRevocationMarkerToRedis(
+                REVOKED_BEFORE_PREFIX + normalizedCode,
+                String.valueOf(cutoff.getEpochSecond()),
+                RETENTION,
+                "user cutoff employeeCode=" + normalizedCode);
     }
 
     public void revokeTokenId(String jti, Duration ttl) {
         if (jti == null || jti.isBlank()) {
-            return;
+            throw new IllegalArgumentException("Token identifier (jti) must not be blank");
         }
-        StringRedisTemplate redis = redisTemplateProvider.getIfAvailable();
+        String normalizedJti = jti.trim();
+        Duration effectiveTtl = (ttl == null || ttl.isNegative() || ttl.isZero())
+                ? Duration.ofMinutes(5)
+                : ttl;
+
+        JdbcTemplate jdbc = requireJdbcTemplate();
+        try {
+            Timestamp expiresAt = Timestamp.from(Instant.now().plus(effectiveTtl));
+            jdbc.update("""
+                    INSERT INTO public.revoked_tokens (jti, expires_at)
+                    VALUES (?, ?)
+                    ON CONFLICT (jti) DO UPDATE
+                    SET expires_at = GREATEST(public.revoked_tokens.expires_at, EXCLUDED.expires_at)
+                    """, normalizedJti, expiresAt);
+            jdbc.update("DELETE FROM public.revoked_tokens WHERE expires_at < CURRENT_TIMESTAMP");
+        } catch (Exception ex) {
+            log.error("Failed to persist durable logout JTI revocation for jti={}: {}",
+                    normalizedJti, ex.getMessage());
+            throw new DurableRevocationException(
+                    "Unable to durably record logout revocation; please retry.", ex);
+        }
+
+        writeRevocationMarkerToRedis(
+                REVOKED_JTI_PREFIX + normalizedJti,
+                "1",
+                effectiveTtl,
+                "logout jti=" + normalizedJti);
+    }
+
+    public boolean isJtiRevoked(String jti) {
+        if (jti == null || jti.isBlank()) {
+            throw new DurableRevocationException("JWT is missing required token identifier (jti)");
+        }
+        String normalizedJti = jti.trim();
+        StringRedisTemplate redis = revocationRedisClient.getTemplate();
+        if (redis != null) {
+            flushPendingSentinelInvalidation(redis);
+            if (redisSecurityStateTrustworthy.get()) {
+                try {
+                    if (redis.opsForValue().get(REVOKED_JTI_PREFIX + normalizedJti) != null) {
+                        return true;
+                    }
+                } catch (Exception ex) {
+                    log.warn("Redis JTI lookup failed for jti={}; falling back to PostgreSQL: {}",
+                            normalizedJti, ex.getMessage());
+                }
+            }
+        }
+        JdbcTemplate jdbc = requireJdbcTemplate();
+        try {
+            Integer count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM public.revoked_tokens WHERE jti = ? AND expires_at >= CURRENT_TIMESTAMP",
+                    Integer.class,
+                    normalizedJti);
+            if (count == null) {
+                throw new DurableRevocationException("Invalid query result from PostgreSQL revocation store");
+            }
+            return count > 0;
+        } catch (DurableRevocationException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new DurableRevocationException("Failed to verify durable logout revocation state", ex);
+        }
+    }
+
+    public boolean isTokenRevokedDurably(String employeeCode, String jti, Long issuedAtEpochSec) {
+        StringRedisTemplate redis = revocationRedisClient.getTemplate();
+        if (redis != null) {
+            flushPendingSentinelInvalidation(redis);
+        }
+
+        JdbcTemplate jdbc = requireJdbcTemplate();
+        boolean hasEmployeeCode = employeeCode != null && !employeeCode.isBlank();
+        boolean hasJti = jti != null && !jti.isBlank();
+        if (!hasEmployeeCode && !hasJti) {
+            throw new DurableRevocationException("Durable revocation verification requires employeeCode or jti");
+        }
+        try {
+            if (hasJti) {
+                Integer jtiCount = jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM public.revoked_tokens WHERE jti = ? AND expires_at >= CURRENT_TIMESTAMP",
+                        Integer.class,
+                        jti.trim());
+                if (jtiCount == null) {
+                    throw new DurableRevocationException("Invalid query result from PostgreSQL revocation store");
+                }
+                if (jtiCount > 0) {
+                    return true;
+                }
+            }
+
+            if (hasEmployeeCode) {
+                List<Object[]> accounts = jdbc.query("""
+                        SELECT ua.active AS account_active, e.active AS employee_active, ua.token_valid_after
+                        FROM public.user_accounts ua
+                        JOIN public.employees e ON ua.employee_id = e.id
+                        WHERE e.employee_code = ?
+                        """,
+                        (rs, rowNum) -> new Object[]{
+                                rs.getBoolean("account_active"),
+                                rs.getBoolean("employee_active"),
+                                rs.getTimestamp("token_valid_after")
+                        },
+                        employeeCode.trim());
+                if (accounts.isEmpty()) {
+                    return true;
+                }
+                Object[] row = accounts.get(0);
+                boolean accountActive = Boolean.TRUE.equals(row[0]);
+                boolean employeeActive = Boolean.TRUE.equals(row[1]);
+                Timestamp cutoff = (Timestamp) row[2];
+                if (!accountActive || !employeeActive) {
+                    return true;
+                }
+                if (cutoff != null && (issuedAtEpochSec == null
+                        || issuedAtEpochSec < cutoff.toInstant().getEpochSecond())) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (DurableRevocationException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            log.error("PostgreSQL durable revocation verification error for employeeCode={} jti={}: {}",
+                    employeeCode, jti, ex.getMessage());
+            throw new DurableRevocationException("Unable to verify durable revocation status", ex);
+        }
+    }
+
+    private JdbcTemplate requireJdbcTemplate() {
+        JdbcTemplate jdbc = jdbcTemplateProvider != null ? jdbcTemplateProvider.getIfAvailable() : null;
+        if (jdbc == null) {
+            throw new DurableRevocationException("PostgreSQL revocation store is unavailable");
+        }
+        return jdbc;
+    }
+
+    private void writeRevocationMarkerToRedis(String key, String value, Duration ttl, String context) {
+        StringRedisTemplate redis = revocationRedisClient.getTemplate();
         if (redis == null) {
             return;
         }
         try {
-            Duration effectiveTtl = (ttl == null || ttl.isNegative() || ttl.isZero())
-                    ? Duration.ofMinutes(5)
-                    : ttl;
-            redis.opsForValue().set(REVOKED_JTI_PREFIX + jti.trim(), "1", effectiveTtl);
+            flushPendingSentinelInvalidation(redis);
+            redis.opsForValue().set(key, value, ttl);
+            if (sentinelInvalidationPending.get()) {
+                invalidateWarmedSentinel(redis);
+            }
         } catch (Exception ex) {
-            log.warn("Unable to write JTI revocation marker to Redis for jti={}: {}",
-                    jti, ex.getMessage());
+            log.warn("Redis revocation write failed for {} ({}); invalidating {} so Gateway falls back to PostgreSQL",
+                    context, ex.getMessage(), WARMED_SENTINEL_KEY);
+            invalidateWarmedSentinel(redis);
+        }
+    }
+
+    private void flushPendingSentinelInvalidation(StringRedisTemplate redis) {
+        if (sentinelInvalidationPending.get()) {
+            invalidateWarmedSentinel(redis);
+        }
+    }
+
+    private void invalidateWarmedSentinel(StringRedisTemplate redis) {
+        markRedisUntrustworthy();
+        if (tryDeleteSentinel(redis)) {
+            sentinelInvalidationPending.set(false);
+            return;
+        }
+        boolean fallbackInvalidated = tryFallbackSentinelInvalidation(redis);
+        sentinelInvalidationPending.set(!fallbackInvalidated);
+    }
+
+    private boolean tryDeleteSentinel(StringRedisTemplate redis) {
+        try {
+            redis.delete(WARMED_SENTINEL_KEY);
+            sentinelInvalidationPending.set(false);
+            return true;
+        } catch (Exception delEx) {
+            sentinelInvalidationPending.set(true);
+            log.error("Failed to delete Redis warmed sentinel {}: {}",
+                    WARMED_SENTINEL_KEY, delEx.getMessage());
+            return false;
+        }
+    }
+
+    private boolean tryFallbackSentinelInvalidation(StringRedisTemplate redis) {
+        try {
+            redis.opsForValue().set(WARMED_SENTINEL_KEY, SENTINEL_INVALIDATED_VALUE, RETENTION);
+            log.warn("Overwrote stale Redis sentinel {} with '{}' so Gateway falls back to PostgreSQL",
+                    WARMED_SENTINEL_KEY, SENTINEL_INVALIDATED_VALUE);
+            return true;
+        } catch (Exception setEx) {
+            log.error("Failed to overwrite Redis warmed sentinel {}: {}",
+                    WARMED_SENTINEL_KEY, setEx.getMessage());
+        }
+        try {
+            redis.expire(WARMED_SENTINEL_KEY, Duration.ofMillis(1));
+            log.warn("Expired stale Redis sentinel {} as fallback invalidation", WARMED_SENTINEL_KEY);
+            return true;
+        } catch (Exception expEx) {
+            log.error("Failed to expire Redis warmed sentinel {} after delete/overwrite failures: {}",
+                    WARMED_SENTINEL_KEY, expEx.getMessage());
+            return false;
+        }
+    }
+
+    private void markRedisUntrustworthy() {
+        redisSecurityStateTrustworthy.set(false);
+        publishReadiness(ReadinessState.REFUSING_TRAFFIC);
+    }
+
+    private void markRedisTrustworthy() {
+        redisSecurityStateTrustworthy.set(true);
+        publishReadiness(ReadinessState.ACCEPTING_TRAFFIC);
+    }
+
+    private void publishReadiness(ReadinessState state) {
+        ApplicationEventPublisher publisher = eventPublisherProvider != null
+                ? eventPublisherProvider.getIfAvailable()
+                : null;
+        if (publisher != null) {
+            AvailabilityChangeEvent.publish(publisher, this, state);
         }
     }
 }

@@ -28,6 +28,15 @@ public class EmployeeOutboxTransactionStore {
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public int renewBatchLease(List<Long> ids, String workerId, Duration leaseDuration) {
+        if (ids == null || ids.isEmpty()) {
+            return 0;
+        }
+        return outboxEventRepository.renewLeaseIfOwned(
+                ids, workerId, OffsetDateTime.now().plus(leaseDuration));
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public boolean markPublished(Long id, String workerId) {
         return outboxEventRepository.markPublishedIfOwned(id, workerId, OffsetDateTime.now()) > 0;
     }

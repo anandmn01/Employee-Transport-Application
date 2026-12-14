@@ -111,6 +111,168 @@ class JwtAuthenticationAndCsrfFilterTest {
         assertEquals(200, bearerRes.getStatus());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void revokedTokenRemainsRejectedAcrossRedisRestartRedisOutageAndDbOutage() throws Exception {
+        ObjectProvider<StringRedisTemplate> provider = mock(ObjectProvider.class);
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(valueOps);
+
+        DurableRevocationLookup durableLookup = mock(DurableRevocationLookup.class);
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(
+                jwtService, provider, durableLookup, RevocationFailurePolicy.FAIL_CLOSED);
+
+        String loggedOutToken = buildToken("EMP-2001", "EMPLOYEE", "jti-logout-1", Date.from(Instant.now().minusSeconds(60)));
+        String freshToken = buildToken("EMP-2002", "EMPLOYEE", "jti-fresh-2", Date.from(Instant.now()));
+
+        // 1. Redis restarted empty (warmed key missing) -> Gateway calls durable lookup -> rejects revoked token
+        when(provider.getIfAvailable()).thenReturn(redis);
+        when(valueOps.get("auth:revocation:warmed")).thenReturn(null);
+        when(durableLookup.isRevoked(eq("EMP-2001"), eq("jti-logout-1"), anyLong())).thenReturn(true);
+
+        MockHttpServletRequest coldRedisReq = new MockHttpServletRequest("GET", "/api/trips/my");
+        coldRedisReq.setCookies(new Cookie(JwtAuthenticationFilter.ACCESS_TOKEN_COOKIE, loggedOutToken));
+        MockHttpServletResponse coldRes = new MockHttpServletResponse();
+        filter.doFilter(coldRedisReq, coldRes, new MockFilterChain());
+        assertEquals(200, coldRes.getStatus());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+
+        // 2. Redis completely throws (unavailable) -> durable lookup still blocks user-wide cutoff & allows valid tokens
+        when(valueOps.get(anyString())).thenThrow(new RuntimeException("Redis connection refused"));
+        String oldUserToken = buildToken("EMP-2003", "EMPLOYEE", "jti-pre-reset", Date.from(Instant.now().minusSeconds(120)));
+        when(durableLookup.isRevoked(eq("EMP-2003"), eq("jti-pre-reset"), anyLong())).thenReturn(true);
+        when(durableLookup.isRevoked(eq("EMP-2002"), eq("jti-fresh-2"), anyLong())).thenReturn(false);
+
+        MockHttpServletRequest redisDownRevoked = new MockHttpServletRequest("GET", "/api/trips/my");
+        redisDownRevoked.addHeader("Authorization", "Bearer " + oldUserToken);
+        filter.doFilter(redisDownRevoked, new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+
+        MockHttpServletRequest redisDownValid = new MockHttpServletRequest("GET", "/api/trips/my");
+        redisDownValid.addHeader("Authorization", "Bearer " + freshToken);
+        filter.doFilter(redisDownValid, new MockHttpServletResponse(), new MockFilterChain());
+        assertNotNull(SecurityContextHolder.getContext().getAuthentication());
+        assertEquals("EMP-2002", SecurityContextHolder.getContext().getAuthentication().getName());
+        SecurityContextHolder.clearContext();
+
+        // 3. Previously revoked logged-out JTI stays blocked even if BOTH Redis AND PostgreSQL fail (L1 + FAIL_CLOSED)
+        when(provider.getIfAvailable()).thenReturn(null);
+        when(durableLookup.isRevoked(any(), any(), any())).thenThrow(new RuntimeException("Postgres unreachable"));
+
+        MockHttpServletRequest bothDownForRevoked = new MockHttpServletRequest("GET", "/api/trips/my");
+        bothDownForRevoked.setCookies(new Cookie(JwtAuthenticationFilter.ACCESS_TOKEN_COOKIE, loggedOutToken));
+        filter.doFilter(bothDownForRevoked, new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+
+        // 4. Unknown token under both Redis & Postgres outage returns HTTP 503 under FAIL_CLOSED
+        MockHttpServletRequest bothDownUnknown = new MockHttpServletRequest("GET", "/api/trips/my");
+        bothDownUnknown.addHeader("Authorization", "Bearer " + freshToken);
+        MockHttpServletResponse failClosedRes = new MockHttpServletResponse();
+        filter.doFilter(bothDownUnknown, failClosedRes, new MockFilterChain());
+        assertEquals(503, failClosedRes.getStatus());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void fallsBackToDurableLookupWhenWarmedSentinelIsInvalidatedAfterRedisWriteFailure() throws Exception {
+        ObjectProvider<StringRedisTemplate> provider = mock(ObjectProvider.class);
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(provider.getIfAvailable()).thenReturn(redis);
+        when(redis.opsForValue()).thenReturn(valueOps);
+
+        // Redis is healthy and returns null for the failed revocation write AND null for the invalidated warmed sentinel
+        when(valueOps.get("auth:revocation:warmed")).thenReturn(null);
+
+        DurableRevocationLookup durableLookup = mock(DurableRevocationLookup.class);
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(
+                jwtService, provider, durableLookup, RevocationFailurePolicy.FAIL_CLOSED);
+
+        String missedLogoutToken = buildToken("EMP-3001", "EMPLOYEE", "jti-missed-write", Date.from(Instant.now().minusSeconds(30)));
+        String postResetValidToken = buildToken("EMP-3002", "EMPLOYEE", "jti-valid-3002", Date.from(Instant.now()));
+        when(durableLookup.isRevoked(eq("EMP-3001"), eq("jti-missed-write"), anyLong())).thenReturn(true);
+        when(durableLookup.isRevoked(eq("EMP-3002"), eq("jti-valid-3002"), anyLong())).thenReturn(false);
+
+        MockHttpServletRequest revokedReq = new MockHttpServletRequest("GET", "/api/trips/my");
+        revokedReq.addHeader("Authorization", "Bearer " + missedLogoutToken);
+        filter.doFilter(revokedReq, new MockHttpServletResponse(), new MockFilterChain());
+
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+        verify(durableLookup).isRevoked(eq("EMP-3001"), eq("jti-missed-write"), anyLong());
+
+        MockHttpServletRequest validReq = new MockHttpServletRequest("GET", "/api/trips/my");
+        validReq.addHeader("Authorization", "Bearer " + postResetValidToken);
+        filter.doFilter(validReq, new MockHttpServletResponse(), new MockFilterChain());
+
+        assertNotNull(SecurityContextHolder.getContext().getAuthentication());
+        assertEquals("EMP-3002", SecurityContextHolder.getContext().getAuthentication().getName());
+        verify(durableLookup).isRevoked(eq("EMP-3002"), eq("jti-valid-3002"), anyLong());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rejectsTokenMissingIssuedAtWhenUserCutoffExistsInRedisOrLocalCache() throws Exception {
+        ObjectProvider<StringRedisTemplate> provider = mock(ObjectProvider.class);
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(provider.getIfAvailable()).thenReturn(redis, (StringRedisTemplate) null);
+        when(redis.opsForValue()).thenReturn(valueOps);
+        when(valueOps.get("auth:revoked-before:EMP-NOIAT"))
+                .thenReturn(String.valueOf(Instant.now().minusSeconds(30).getEpochSecond()));
+
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(
+                jwtService, provider, mock(DurableRevocationLookup.class), RevocationFailurePolicy.FAIL_CLOSED);
+
+        String tokenWithoutIssuedAt = Jwts.builder()
+                .id("jti-no-iat")
+                .subject("EMP-NOIAT")
+                .claim("role", "EMPLOYEE")
+                .expiration(new Date(System.currentTimeMillis() + 60_000L))
+                .signWith(signingKey)
+                .compact();
+
+        MockHttpServletRequest req1 = new MockHttpServletRequest("GET", "/api/trips/my");
+        req1.addHeader("Authorization", "Bearer " + tokenWithoutIssuedAt);
+        filter.doFilter(req1, new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+
+        // Second check when Redis unavailable hits L1 local cutoff cache and still rejects
+        MockHttpServletRequest req2 = new MockHttpServletRequest("GET", "/api/trips/my");
+        req2.addHeader("Authorization", "Bearer " + tokenWithoutIssuedAt);
+        filter.doFilter(req2, new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rejectsWarmedPathAndFallsBackToPostgresWhenStartupOverwroteStaleSentinelToInvalidated() throws Exception {
+        ObjectProvider<StringRedisTemplate> provider = mock(ObjectProvider.class);
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(provider.getIfAvailable()).thenReturn(redis);
+        when(redis.opsForValue()).thenReturn(valueOps);
+
+        // Auth Service startup DEL failed, so fallback overwrote sentinel to "INVALIDATED"; revoked JTI was not synced
+        when(valueOps.get("auth:revocation:warmed")).thenReturn("INVALIDATED");
+        when(valueOps.get("auth:revoked-jti:jti-stale-4001")).thenReturn(null);
+
+        DurableRevocationLookup durableLookup = mock(DurableRevocationLookup.class);
+        when(durableLookup.isRevoked(eq("EMP-4001"), eq("jti-stale-4001"), anyLong())).thenReturn(true);
+
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(
+                jwtService, provider, durableLookup, RevocationFailurePolicy.FAIL_CLOSED);
+
+        String staleRevokedToken = buildToken("EMP-4001", "EMPLOYEE", "jti-stale-4001", Date.from(Instant.now().minusSeconds(45)));
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/trips/my");
+        req.addHeader("Authorization", "Bearer " + staleRevokedToken);
+        filter.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+        verify(durableLookup).isRevoked(eq("EMP-4001"), eq("jti-stale-4001"), anyLong());
+    }
+
     private String buildToken(String sub, String role, String jti, Date issuedAt) {
         return Jwts.builder()
                 .id(jti)

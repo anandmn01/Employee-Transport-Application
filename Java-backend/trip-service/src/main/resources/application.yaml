@@ -182,6 +182,7 @@ app:
     enabled: ${KAFKA_ENABLED:true}
   outbox:
     poll-ms: 2000
+    lease-seconds: ${OUTBOX_LEASE_SECONDS:310}
 
 logging:
   file:

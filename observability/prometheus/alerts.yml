@@ -1,0 +1,56 @@
+groups:
+  - name: fleetpulse-production-alerts
+    rules:
+      - alert: ServiceTargetDown
+        expr: up == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Microservice target down ({{ $labels.instance }})"
+          description: "Prometheus cannot scrape /actuator/prometheus on {{ $labels.instance }} for 30s."
+
+      - alert: GatewayHigh5xxRate
+        expr: sum(rate(http_server_requests_seconds_count{application="API-GATEWAY",status=~"5.."}[2m])) > 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High 5xx error rate at API Gateway"
+          description: "API Gateway (application=API-GATEWAY) is returning more than 1 5xx response/sec over 2m."
+
+      - alert: Resilience4jCircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{state="open"} == 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "CircuitBreaker OPEN ({{ $labels.name }})"
+          description: "Downstream dependency {{ $labels.name }} circuit breaker is OPEN."
+
+      - alert: OutboxLeaseLostOrFailedEvents
+        expr: increase(etms_outbox_failed_total[5m]) > 5 or increase(etms_outbox_lease_lost_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox publish failures or lost leases detected"
+          description: "Outbox relay experienced failures or lost ownership leases in the last 5m."
+
+      - alert: KafkaDltMessagesReceived
+        expr: increase(etms_kafka_dlt_total[5m]) > 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka messages routed to Dead-Letter Topic ({{ $labels.topic }})"
+          description: "Consumer exhausted retries and routed messages to {{ $labels.topic }}."
+
+      - alert: HikariPoolNearSaturation
+        expr: (hikaricp_connections_active / clamp_min(hikaricp_connections_max, 1)) > 0.85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HikariCP pool >85% saturated ({{ $labels.pool }})"
+          description: "Connection pool {{ $labels.pool }} is nearing its maximum capacity."

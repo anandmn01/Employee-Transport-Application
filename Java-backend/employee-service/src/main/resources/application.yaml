@@ -103,6 +103,9 @@ app:
     enabled: ${KAFKA_ENABLED:true}
   outbox:
     poll-ms: 2000
+    lease-seconds: ${OUTBOX_LEASE_SECONDS:310}
+    verify-schema: ${VERIFY_OUTBOX_SCHEMA:true}
+    schema-wait-seconds: ${OUTBOX_SCHEMA_WAIT_SECONDS:30}
 
 logging:
   file:

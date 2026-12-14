@@ -77,6 +77,9 @@ management:
       probes:
         enabled: true
       show-details: always
+      group:
+        readiness:
+          include: readinessState,revocationReadiness
   metrics:
     tags:
       application: ${spring.application.name}
@@ -146,6 +149,12 @@ security:
 app:
   kafka:
     enabled: ${KAFKA_ENABLED:true}
+  security:
+    revocation:
+      redis:
+        host: ${REVOCATION_REDIS_HOST:}
+        port: ${REVOCATION_REDIS_PORT:6379}
+        password: ${REVOCATION_REDIS_PASSWORD:}
 
 logging:
   file:

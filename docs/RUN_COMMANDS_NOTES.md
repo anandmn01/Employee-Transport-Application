@@ -22,9 +22,11 @@ docker compose ps
 
 ---
 
-## 2. Start All 7 Backend Services + React Frontend
+## 2. Start All 7 Backend Services + React Frontend (Local Development)
 
-Run from PowerShell (starts all 7 JARs in order, runs Flyway `V1`–`V4`, captures boot logs in `$env:TEMP\etms-logs`, and starts Vite on `:5173`):
+Run from PowerShell (starts all 7 JARs in order, runs Flyway **`V1`–`V7`** owned by `trip-service`, captures boot logs in `$env:TEMP\etms-logs`, and starts Vite on `:5173`):
+
+> **Local Dev Credentials Warning**: The variables below (`password`, `bootstrap-admin-local`, `change-me-local`, `FAIL_OPEN`, plaintext local Redis/Kafka) are **strictly for local development on `127.0.0.1`**. For **production deployment**, use [`docker-compose.prod.yml`](../docker-compose.prod.yml) + [`.env.production.example`](../.env.production.example) backed by your Secrets Manager / Vault with explicit required secrets (`:?`), `REVOCATION_FAILURE_POLICY=FAIL_CLOSED`, `COOKIE_SECURE=true`, TLS termination (`:443`), `redis-security` (`noeviction`), and encrypted Kafka `SASL_SSL`.
 
 ```powershell
 Set-Location "C:\Users\pc\StudioProjects\employee_mobile_app"
@@ -32,7 +34,7 @@ Set-Location "C:\Users\pc\StudioProjects\employee_mobile_app"
 # Stop any leftover backend Java processes
 Get-CimInstance Win32_Process -Filter "Name='java.exe' AND CommandLine LIKE '%Java-backend%'" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 
-# Set database & session secrets
+# LOCAL DEVELOPMENT ONLY — never reuse these values outside localhost!
 $env:DB_PASSWORD = "password"
 $env:ADMIN_BOOTSTRAP_SECRET = "bootstrap-admin-local"
 $env:GRAFANA_ADMIN_PASSWORD = "change-me-local"
@@ -170,16 +172,23 @@ foreach ($d in @('discovery-server','api-gateway','auth-service','employee-servi
 
 ## 8. Run Tests
 
-**Backend unit & feature tests:**
+**Backend unit & EmbeddedKafka tests:**
 
 ```powershell
-.\Java-backend\api-gateway\mvnw.cmd -f .\Java-backend\api-gateway\pom.xml test -Dtest=JwtServiceTest,GatewayRateLimitFilterTest,JwtAuthenticationAndCsrfFilterTest
-.\Java-backend\auth-service\mvnw.cmd -f .\Java-backend\auth-service\pom.xml test -Dtest=AuthServiceTest,JwtServiceTest,AuthEventConsumerTest
-.\Java-backend\employee-service\mvnw.cmd -f .\Java-backend\employee-service\pom.xml test -Dtest=EmployeeServiceTest
-.\Java-backend\driver-service\mvnw.cmd -f .\Java-backend\driver-service\pom.xml test -Dtest=DriverServiceTest,DriverControllerTest,RedisSerializationTest
-.\Java-backend\vehicle-service\mvnw.cmd -f .\Java-backend\vehicle-service\pom.xml test -Dtest=VehicleServiceTest,VehicleControllerTest
-.\Java-backend\trip-service\mvnw.cmd -f .\Java-backend\trip-service\pom.xml test -Dtest=TripServiceTest,ResilientDownstreamClientTest,TripEventConsumerAndOutboxTest
+.\Java-backend\api-gateway\mvnw.cmd -f .\Java-backend\api-gateway\pom.xml -Dtest=JwtServiceTest,GatewayRateLimitFilterTest,JwtAuthenticationAndCsrfFilterTest test
+.\Java-backend\auth-service\mvnw.cmd -f .\Java-backend\auth-service\pom.xml -Dtest=AuthServiceTest,JwtServiceTest,AuthEventConsumerTest test
+.\Java-backend\employee-service\mvnw.cmd -f .\Java-backend\employee-service\pom.xml -Dtest=EmployeeServiceTest,EmployeeOutboxRelaySchedulerTest test
+.\Java-backend\driver-service\mvnw.cmd -f .\Java-backend\driver-service\pom.xml -Dtest=DriverServiceTest,DriverControllerTest,RedisSerializationTest test
+.\Java-backend\vehicle-service\mvnw.cmd -f .\Java-backend\vehicle-service\pom.xml -Dtest=VehicleServiceTest,VehicleControllerTest test
+.\Java-backend\trip-service\mvnw.cmd -f .\Java-backend\trip-service\pom.xml -Dtest=TripServiceTest,ResilientDownstreamClientTest,TripEventConsumerAndOutboxTest,TripKafkaDeliveryEmbeddedTest test
 ```
+
+**Production Hardening, Migrations (`V1`–`V7`) & Backups:**
+
+- Run dedicated `trip-service` migrations before rolling out other services outside Compose: `.\scripts\run-migrations.ps1` (`./scripts/run-migrations.sh`)
+- Verify empty DB & pre-Flyway V1 upgrades on disposable test databases only: `.\scripts\verify-migrations.ps1 -ConfirmDisposableDb`
+- Launch production-hardened stack (`edge-proxy` TLS `:443`, `SASL_SSL` Kafka, `noeviction` `redis-security`, `FAIL_CLOSED`, `COOKIE_SECURE=true`, Prometheus alerts, scheduled backups):
+  `docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml --profile app --profile backup up -d --build`
 
 **Frontend tests & build:**
 

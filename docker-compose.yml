@@ -50,14 +50,16 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
       CLUSTER_ID: "4L6g3nShT-eMCtK--X56sw"
     volumes:
       - kafka_data:/var/lib/kafka/data
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
-      interval: 10s
-      timeout: 5s
+      interval: 20s
+      timeout: 15s
       retries: 12
+      start_period: 30s
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -181,6 +183,8 @@ services:
       - "127.0.0.1:8761:8761"
     environment:
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs
@@ -215,6 +219,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs
@@ -243,6 +249,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs
@@ -271,6 +279,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs
@@ -299,6 +309,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs
@@ -315,6 +327,8 @@ services:
     networks:
       - etms-net
     depends_on:
+      trip-service:
+        condition: service_healthy
       employee-service:
         condition: service_healthy
     environment:
@@ -332,6 +346,8 @@ services:
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       ADMIN_BOOTSTRAP_SECRET: ${ADMIN_BOOTSTRAP_SECRET:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs
@@ -358,9 +374,13 @@ services:
       EUREKA_URL: http://discovery-server:8761/eureka/
       REDIS_HOST: redis
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      AUTH_SERVICE_URL: http://auth-service:8083
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       JWT_SECRET: ${JWT_SECRET:-}
       REVOCATION_FAILURE_POLICY: ${REVOCATION_FAILURE_POLICY:-FAIL_OPEN}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms96m -Xmx256m}
       LOG_DIR: /app/logs
     volumes:
       - ./logs:/app/logs

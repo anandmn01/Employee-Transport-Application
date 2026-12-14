@@ -40,9 +40,10 @@ jobs:
         run: |
           chmod +x mvnw
           if [ -z "${{ matrix.tests }}" ]; then
-            ./mvnw -B test-compile package -DskipTests
+            ./mvnw -B package -DskipTests
           else
-            ./mvnw -B test -Dtest="${{ matrix.tests }}" package -DskipTests
+            ./mvnw -B "-Dtest=${{ matrix.tests }}" test
+            ./mvnw -B package -DskipTests
           fi
 
   integration-and-migrations:
@@ -113,6 +114,7 @@ jobs:
           PG_PORT: "5432"
           PG_USER: user
           PG_PASSWORD: ci_pg_password
+          CONFIRM_DISPOSABLE_DB: "true"
         run: ./scripts/verify-migrations.sh
       - name: Run full PostgreSQL + Live Redis + Live Kafka Integration Test
         working-directory: Java-backend/trip-service
@@ -189,7 +191,9 @@ jobs:
           ADMIN_BOOTSTRAP_SECRET=ci \
           KAFKA_SASL_USERNAME=ci \
           KAFKA_SASL_PASSWORD=ci \
-            docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app config -q
+          KAFKA_SSL_KEYSTORE_PASSWORD=ci \
+          KAFKA_SSL_TRUSTSTORE_PASSWORD=ci \
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app --profile backup config -q
       - name: Start Full Compose Stack & Verify E2E Gateway Workflow
         env:
           DB_PASSWORD: ci_e2e_db_password

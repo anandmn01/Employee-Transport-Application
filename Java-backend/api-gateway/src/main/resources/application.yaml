@@ -80,6 +80,8 @@ management:
 security:
   jwt:
     secret: ${JWT_SECRET}
+  internal:
+    secret: ${INTERNAL_SERVICE_SECRET:}
 
 app:
   cors:
@@ -90,6 +92,11 @@ app:
     revocation:
       # Explicit policy when Redis is unreachable: FAIL_OPEN (local convenience) or FAIL_CLOSED (returns HTTP 503)
       failure-policy: ${REVOCATION_FAILURE_POLICY:FAIL_OPEN}
+      redis:
+        host: ${REVOCATION_REDIS_HOST:}
+        port: ${REVOCATION_REDIS_PORT:6379}
+        password: ${REVOCATION_REDIS_PASSWORD:}
+      auth-service-url: ${AUTH_SERVICE_URL:http://localhost:8083}
   rate-limit:
     enabled: ${RATE_LIMIT_ENABLED:true}
     auth-per-minute: ${RATE_LIMIT_AUTH_PER_MIN:30}

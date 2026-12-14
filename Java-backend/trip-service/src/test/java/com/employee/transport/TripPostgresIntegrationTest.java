@@ -92,8 +92,8 @@ class TripPostgresIntegrationTest {
         List<String> appliedVersions = jdbcTemplate.queryForList(
                 "SELECT version FROM flyway_schema_history WHERE success = true AND version IS NOT NULL ORDER BY installed_rank",
                 String.class);
-        assertTrue(appliedVersions.containsAll(List.of("1", "2", "3", "4", "5", "6")),
-                "Expected Flyway migrations V1-V6 to be applied cleanly, found: " + appliedVersions);
+        assertTrue(appliedVersions.containsAll(List.of("1", "2", "3", "4", "5", "6", "7")),
+                "Expected Flyway migrations V1-V7 to be applied cleanly, found: " + appliedVersions);
 
         List<String> indexes = jdbcTemplate.queryForList(
                 "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'",
@@ -104,8 +104,14 @@ class TripPostgresIntegrationTest {
                 "uk_trips_vehicle_schedule_active",
                 "idx_trips_date_shift_status",
                 "idx_trip_passengers_emp_active_trip",
-                "idx_outbox_events_claimable"
+                "idx_outbox_events_claimable",
+                "idx_revoked_tokens_expires_at"
         )), "Missing expected partial/scalability indexes: " + indexes);
+
+        Integer revokedTableCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='revoked_tokens'",
+                Integer.class);
+        assertEquals(1, revokedTableCount);
 
         Integer isActiveCol = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='trip_passengers' AND column_name='is_active'",

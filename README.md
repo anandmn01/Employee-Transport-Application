@@ -21,8 +21,8 @@ An enterprise corporate commute and fleet orchestration platform built with **Sp
 
 ## 🌟 Key Capabilities
 
-- **Hardened JWT Cookie, CSRF & Role-Based Security**: `auth-service` authenticates employees with BCrypt (`min 8`, `max 72` chars) and sets `HttpOnly`, `SameSite=Strict` session cookies (`etms_access_token`) alongside a readable double-submit `XSRF-TOKEN` cookie (`X-XSRF-TOKEN` header verified by `api-gateway`), plus secret-guarded admin bootstrapping (`/api/auth/bootstrap-admin`), `/api/auth/me`, `/api/auth/change-password`, and `/api/auth/logout` (`jti` revocation).
-- **Explicit Token Revocation Failure Policy (`FAIL_OPEN` / `FAIL_CLOSED`)**: `api-gateway` checks Redis for revoked `jti`s and `auth:revoked-before` cutoffs with a short-TTL in-memory fallback cache (`L1`) and durable PostgreSQL `user_accounts.token_valid_after` (`V5`) timestamps; `docker-compose.prod.yml` enforces strict `REVOCATION_FAILURE_POLICY=FAIL_CLOSED` (`503` when Redis is unreachable).
+- **Hardened JWT Cookie, CSRF & Non-Evicting Revocation Store**: `auth-service` authenticates employees with BCrypt (`min 8`, `max 72` chars) and sets `HttpOnly`, `SameSite=Strict` session cookies (`ETMS_ACCESS_TOKEN`) alongside a readable double-submit `XSRF-TOKEN` cookie (`X-XSRF-TOKEN` header verified by `api-gateway`), plus secret-guarded admin bootstrapping (`/api/auth/bootstrap-admin`), `/api/auth/me`, `/api/auth/change-password`, and `/api/auth/logout`.
+- **Isolated Security Redis (`noeviction` + AOF) & Durable Fallbacks**: Production Compose isolates token revocation markers (`auth:revoked-jti:*`, `auth:revoked-before:*`) on a dedicated `redis-security` instance configured with `--maxmemory-policy noeviction --appendonly yes`, separated from evictable domain caches (`redis` `allkeys-lru`), alongside durable PostgreSQL `user_accounts.token_valid_after` (`V5`) and `revoked_tokens` (`V7`) tables and strict `REVOCATION_FAILURE_POLICY=FAIL_CLOSED` (`503` if `redis-security` is unreachable).
 - **Internal Service Authentication**: Inter-service calls (`auth-service -> employee-service` via `RestClient`, and `trip-service -> employee/driver/vehicle-service` via OpenFeign) authenticate using `X-Internal-Service-Token` (`ROLE_SERVICE`).
 - **Capacity-Aware Trip Grouping**: `GET /api/trips/group-preview` clusters unassigned active employees by pickup zone and splits oversized groups into vehicle-capacity-sized batches, automatically setting `requiresAdminReview = true` when a batch has `<= 2` passengers or no suitable unassigned vehicle is available.
 - **Database & Concurrency Protection**:
@@ -95,12 +95,13 @@ Versioned schema migrations are **owned exclusively by `trip-service`** via **Fl
 3. **`V3__driver_vehicle_schedule_unique_indexes.sql`** — Creates partial unique indexes `uk_trips_driver_schedule_active` and `uk_trips_vehicle_schedule_active` (`WHERE ... IS NOT NULL AND status <> 'CANCELLED'`).
 4. **`V4__scalability_indexes_and_outbox.sql`** — Adds composite/partial query indexes across trips and employees plus asynchronous messaging & idempotency tables (`outbox_events`, `processed_events`, `trip_audit_logs`).
 5. **`V5__token_revocation_durable_column.sql`** — Adds `user_accounts.token_valid_after` so token-cutoff revocations survive Redis restarts/flushes and Gateway fallback verification.
-6. **`V6__outbox_claim_lease.sql`** — Adds `outbox_events.claimed_by`, `claimed_until`, and partial index `idx_outbox_events_claimable` so outbox relays claim rows in a short `REQUIRES_NEW` transaction, publish to Kafka lock-free, and recover abandoned worker leases automatically.
+6. **`V6__outbox_claim_lease.sql`** — Adds `outbox_events.claimed_by`, `claimed_until`, and partial index `idx_outbox_events_claimable` so outbox relays claim rows in a short `REQUIRES_NEW` transaction, publish to Kafka lock-free with `310s` bounded leases + heartbeat renewal, and recover abandoned worker leases automatically.
+7. **`V7__revoked_tokens.sql`** — Adds `public.revoked_tokens (jti, expires_at)` + `idx_revoked_tokens_expires_at` so explicit logout revocations are persisted durably in PostgreSQL alongside `redis-security`.
 
 Flyway is configured with `baseline-on-migrate: true` and `baseline-version: 1`, so:
-- A **fresh empty database** automatically applies `V1 -> V2 -> V3 -> V4 -> V5 -> V6` on `trip-service` startup.
-- An **existing pre-Flyway database** baselines cleanly on `V1` and applies idempotent `V2` through `V6` safely.
-- **`trip-service` must start before `auth-service`, `employee-service`, `driver-service`, and `vehicle-service`** on clean environments (enforced by `depends_on` in Docker Compose).
+- A **fresh empty database** automatically applies `V1 -> V2 -> V3 -> V4 -> V5 -> V6 -> V7` on `trip-service` startup.
+- An **existing pre-Flyway database** baselines cleanly on `V1` and applies idempotent `V2` through `V7` safely.
+- **`trip-service` owns and must execute V1–V7 before `auth-service`, `employee-service`, `driver-service`, and `vehicle-service` start** (enforced by `depends_on: condition: service_healthy` in Compose; `employee-service` also verifies `V6` `claimed_by`/`claimed_until` readiness on boot via `EmployeeOutboxSchemaValidator`; Kubernetes/VM deployments can run `./scripts/run-migrations.sh` as a pre-deploy Job).
 
 ### Create the Database (PostgreSQL on `:9010`)
 
@@ -128,7 +129,8 @@ Never hardcode secrets in configuration files or source code. Export these varia
 | `COOKIE_SECURE` | `auth-service` | Set `HttpOnly` JWT & CSRF cookie `Secure` flag (`true` under HTTPS) | `false` (`true` in prod) |
 | `REDIS_PASSWORD` | `api-gateway` + 5 DB services | Redis `--requirepass` credential | empty dev / **required in prod** |
 | `GRAFANA_ADMIN_USER` / `PASSWORD` | `grafana` | Authenticated Grafana UI login | `admin` / **required in prod** |
-| `KAFKA_SECURITY_PROTOCOL` | All 5 Kafka services | Broker transport security (`PLAINTEXT`, `SASL_PLAINTEXT`, `SASL_SSL`) | `PLAINTEXT` (`SASL_PLAINTEXT` in prod) |
+| `KAFKA_SECURITY_PROTOCOL` | All 5 Kafka services | Broker transport security (`PLAINTEXT` dev, `SASL_SSL` prod) | `PLAINTEXT` (`SASL_SSL` in prod) |
+| `KAFKA_SSL_KEYSTORE_PASSWORD` / `TRUSTSTORE_PASSWORD` | `kafka` + 5 Kafka services | PKCS12 TLS keystore & truststore passwords | **required in prod** |
 | `EMPLOYEE_SERVICE_URL` | `auth-service` (optional) | Direct URL override for `EmployeeClient` | `http://localhost:8082` |
 | `FLYWAY_ENABLED` | `trip-service` (optional) | Enable/disable automatic Flyway migration on startup | `true` |
 | `VITE_API_BASE_URL` | `react-frontend` (optional) | API Gateway URL used by the React UI (`react-frontend/.env`) | `http://localhost:8081` |
@@ -168,7 +170,7 @@ Start the modules in the following order (in separate terminals sharing the envi
    cd Java-backend/discovery-server
    .\mvnw.cmd spring-boot:run
    ```
-2. **Trip Service (`:8086`)** *(owns and runs Flyway `V1`–`V6` database migrations automatically)*:
+2. **Trip Service (`:8086`)** *(owns and runs Flyway `V1`–`V7` database migrations automatically)*:
    ```powershell
    cd Java-backend/trip-service
    .\mvnw.cmd spring-boot:run
@@ -238,11 +240,15 @@ Or build and start the entire containerized stack (`postgres` + 7 Spring Boot se
 docker compose --profile app up -d --build
 ```
 
-For **production hardening** (required non-empty secrets `:?`, private unexposed internal ports, Redis `--requirepass`, Kafka SASL auth, `REVOCATION_FAILURE_POLICY=FAIL_CLOSED`, and `COOKIE_SECURE=true`), populate `.env.production` from [`.env.production.example`](.env.production.example) and run:
+For **production hardening**, populate secrets via your Secrets Manager / Vault (or `.env.production` modeled on [`.env.production.example`](.env.production.example)), supply CA-signed / ACME PKI certificates under `deploy/certs/kafka` and `deploy/certs/edge` (`./scripts/generate-prod-certs.sh` creates self-signed certificates for **staging/local validation only**, not public production hostnames), and launch with HTTPS edge termination (`edge-proxy` `:443`), encrypted Kafka `SASL_SSL`, isolated `noeviction` `redis-security`, private internal ports, `FAIL_CLOSED` JWT revocation, Prometheus alert rules (`observability/prometheus/alerts.yml` matching Micrometer `application="API-GATEWAY"`), and optional scheduled backups (`--profile backup` running `pg_dump -Fc`, SHA256, and `pg_restore --list` archive checks; run `CONFIRM_DISPOSABLE_DB=true ./scripts/verify-backup-restore.sh <dump>` periodically against a disposable DB for full SQL replay validation):
 
-```powershell
-docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml --profile app up -d --build
+```bash
+./scripts/generate-prod-certs.sh   # STAGING / LOCAL ONLY; use real CA/ACME certs for public production hostnames
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml --profile app --profile backup up -d --build
 ```
+
+> [!WARNING]
+> **Disposable Migration Test Warning**: `scripts/verify-migrations.ps1` and `scripts/verify-migrations.sh` execute `DROP DATABASE IF EXISTS` on disposable test schemas (`etms_mig_empty`, `etms_mig_v1`). Both scripts require explicit opt-in (`-ConfirmDisposableDb` / `CONFIRM_DISPOSABLE_DB=true`) and refuse remote or production database names—never reuse `etms_mig_empty` or `etms_mig_v1` for persistent data.
 
 CI/CD pipeline: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
@@ -274,10 +280,15 @@ Employee-Transport-Application/
 │   ├── driver-service/             # Driver Catalog Service, Redis, Fleet Events (:8084)
 │   ├── vehicle-service/            # Vehicle Fleet Service, Redis, Fleet Events (:8085)
 │   └── trip-service/               # Trip Orchestration, Resilience4j, Kafka, Flyway (:8086)
+├── deploy/
+│   └── nginx/
+│       └── nginx-tls.conf          # Production HTTPS/TLS termination proxy (:443 -> Gateway & React)
 ├── docs/
+│   ├── RUN_COMMANDS_NOTES.md
 │   └── SCALABILITY_AND_OBSERVABILITY_GUIDE.md
-├── observability/                  # Prometheus, Tempo, Loki, Promtail, Grafana provisioning
+├── observability/                  # Prometheus (incl. alerts.yml), Tempo, Loki, Promtail, Grafana provisioning
 ├── react-frontend/                 # React + Vite Web Portal (:5173)
+├── scripts/                        # Migration runner, backup/restore, TLS cert gen, & CI smoke tests
 ├── docker-compose.yml
 ├── docker-compose.prod.yml
 ├── .env.example

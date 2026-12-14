@@ -52,6 +52,11 @@ public class SecurityConfig {
                     .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**", "/actuator/info", "/actuator/prometheus", "/actuator/metrics", "/actuator/metrics/**", "/actuator/circuitbreakers", "/actuator/circuitbreakers/**", "/actuator/retries", "/actuator/retries/**", "/actuator/bulkheads", "/actuator/bulkheads/**").permitAll()
 
                     .requestMatchers(
+                            HttpMethod.GET,
+                            "/internal/auth/revocation-status"
+                    ).hasRole("SERVICE")
+
+                    .requestMatchers(
                             HttpMethod.POST,
                             "/api/auth/login",
                             "/api/auth/bootstrap-admin"
@@ -63,6 +68,11 @@ public class SecurityConfig {
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
 
                     .requestMatchers(
+                            HttpMethod.GET,
+                            "/internal/auth/revocation-status"
+                    ).hasRole("SERVICE")
+
+                    .requestMatchers(
                             HttpMethod.POST,
                             "/api/auth/logout"
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
@@ -71,6 +81,11 @@ public class SecurityConfig {
                             HttpMethod.PUT,
                             "/api/auth/change-password"
                     ).hasAnyRole("ADMIN", "EMPLOYEE")
+
+                    .requestMatchers(
+                            HttpMethod.GET,
+                            "/internal/auth/revocation-status"
+                    ).hasRole("SERVICE")
 
                     .requestMatchers(
                             HttpMethod.POST,
