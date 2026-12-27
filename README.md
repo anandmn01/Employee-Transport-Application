@@ -8,10 +8,6 @@
 
 A full-stack corporate employee commute and fleet management platform built with **Spring Boot / Spring Cloud microservices** (`Java-backend/`), **PostgreSQL + Flyway** (`V1`–`V7`), **Redis**, **Kafka**, **OpenTelemetry / Grafana**, and a **React + Vite** portal (`react-frontend/`).
 
-<p align="center">
-  <img src="assets/screenshots/login_screen.png" alt="FleetPulse Login Screen" width="820px" />
-</p>
-
 ---
 
 ## Key Features
