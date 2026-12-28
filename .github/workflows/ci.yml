@@ -115,6 +115,7 @@ jobs:
           PG_USER: user
           PG_PASSWORD: ci_pg_password
           CONFIRM_DISPOSABLE_DB: "true"
+          JWT_SECRET: dGVzdC1qd3Qtc2VjcmV0LWZvci1jaS12YWxpZGF0aW9uLW9ubHktMzItYnl0ZXM=
         run: ./scripts/verify-migrations.sh
       - name: Run full PostgreSQL + Live Redis + Live Kafka Integration Test
         working-directory: Java-backend/trip-service
